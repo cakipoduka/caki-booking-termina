@@ -6246,6 +6246,25 @@ def smije_ispraviti_termin(red, nastavnik: str = "", sada=None, rok_sati: int = 
     return True, ""
 
 
+def smije_obrisati_termin(red, nastavnik: str = "", sada=None, rok_sati: int = ROK_ISPRAVKA_SATI):
+    """(smije, razlog) za BRISANJE krivo upisanog termina.
+    2.12.2026. (Cakijev zahtjev, varijanta B): svoj 📅 Zakazan termin profesor smije obrisati
+    BILO KAD — zakazan termin se ne naplaćuje (status_obracuna „Zakazano"), pa brisanje nema
+    financijski učinak. Za sve ostale statuse (Održan, Nije došao…) vrijedi isto pravilo kao za
+    ispravak: svoj termin, u roku od `rok_sati` od upisa, dok nije obračunat.
+    Povod: 4.11.2026. dupli „Zakazan" uz već upisan „Održan" nije se mogao maknuti nakon 24 h.
+    NAPOMENA: O22 (2.12.2026.) predviđa poništavanje umjesto brisanja — ovo je privremeno pravilo
+    dok se ne izvede O23."""
+    g = (lambda k: _cisto(red.get(k) if hasattr(red, "get") else "").strip())
+    if nastavnik and g("status_termina") == "Zakazan":
+        if g("status_obracuna") in ("Obračunato", "Otpisano"):
+            return False, "Termin je već obračunat — prvo odbaci njegov dokument u 💶 Financije."
+        if g("nastavnik") != nastavnik:
+            return False, "Možete mijenjati samo svoje termine."
+        return True, ""
+    return smije_ispraviti_termin(red, nastavnik, sada=sada, rok_sati=rok_sati)
+
+
 POLJA_ISPRAVKA = ("datum", "vrijeme", "duljina_min", "oblik", "broj_ucenika_u_grupi", "predmet",
                   "stupanj_skolovanja", "status_termina", "napomena_javna", "napomena_interna",
                   "placeno_oznaka_prof")
@@ -6324,14 +6343,15 @@ def isti_termini(df_instr, ucenik_id: str, datum, vrijeme: str = "", bez_id: str
 
 def obrisi_termin_instrukcija(sheet, termin_id: str, nastavnik: str = "",
                               rok_sati: int = ROK_ISPRAVKA_SATI) -> None:
-    """Brisanje krivo upisanog termina: profesor svoj i u roku, admin bilo koji (osim obračunatog)."""
+    """Brisanje krivo upisanog termina: profesor svoj i u roku (Zakazan bilo kad, v. smije_obrisati_termin),
+    admin bilo koji (osim obračunatog)."""
     ws = sheet.worksheet("Instrukcije_termini")
     df = _load_worksheet_df(ws)
     red = df[df["termin_id"].astype(str) == str(termin_id)]
     if red.empty:
         raise ValueError("Termin nije pronađen — osvježi stranicu.")
     r = red.iloc[0]
-    smije, razlog = smije_ispraviti_termin(r, nastavnik, rok_sati=rok_sati)
+    smije, razlog = smije_obrisati_termin(r, nastavnik, rok_sati=rok_sati)
     if not smije:
         raise ValueError(razlog)
     ws.delete_rows(int(r["_row"]))
