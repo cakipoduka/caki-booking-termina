@@ -474,8 +474,14 @@ def load_rezervacije(sheet) -> pd.DataFrame:
     return _load_worksheet_df(sheet.worksheet("Rezervacije"))
 
 
-def kreiraj_grupu(sheet, program, dan, vrijeme, ucionica, kapacitet, tip, aktivna=True, redovni_nastavnik=""):
-    """Redak se slaže PO ZAGLAVLJU taba Grupe (ne dodaje stupce). Razdoblje: spremi_razdoblje(grupa_id, ...)."""
+def kreiraj_grupu(sheet, program, dan, vrijeme, ucionica, kapacitet, tip, aktivna=True, redovni_nastavnik="",
+                  nastavnici=None):
+    """Redak se slaže PO ZAGLAVLJU taba Grupe. Razdoblje: spremi_razdoblje(grupa_id, ...).
+    6.12.2026.: `nastavnici` = profesori s pristupom (višepredmetni programi, npr. PRELOG: dva fizičara,
+    biologinja, kemičar) — tada se stupac "nastavnici" po potrebi doda na desni kraj taba."""
+    popis = nastavnici_iz_teksta(nastavnici)
+    if popis:
+        _osiguraj_tab_stupce(sheet, "Grupe", [STUPAC_NASTAVNICI_GRUPE])
     ws = sheet.worksheet("Grupe")
     headers = ws.row_values(1)
     grupa_id = "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
@@ -483,6 +489,7 @@ def kreiraj_grupu(sheet, program, dan, vrijeme, ucionica, kapacitet, tip, aktivn
         "grupa_id": grupa_id, "program": program, "dan": dan, "vrijeme": vrijeme, "ucionica": ucionica,
         "kapacitet": kapacitet, "tip": tip, "aktivna": "da" if aktivna else "ne", "admin_rezervirano": 0,
         "redovni_nastavnik": str(redovni_nastavnik), "sezona": SEZONA,
+        STUPAC_NASTAVNICI_GRUPE: ", ".join(popis),
     }
     ws.append_row([vrijednosti.get(h, "") for h in headers])
     return grupa_id
@@ -6158,89 +6165,298 @@ def obrisi_blok(sheet, blok_id: str) -> None:
 
 
 # ------------------------------------------------------------------
-# 🙋 PROFESOR SAM BIRA BLOK I PREDMET (6.12.2026., PRELOG 2027)
-# Admin više ne mora unaprijed upisati predmet po bloku: grupa ima popis datuma (izmjenične nedjelje),
-# svaki datum ima 2 bloka, a profesor u portalu uzme prazno mjesto i kaže koji predmet drži.
-# Aplikacija pazi na (1) kvotu predmeta u grupi, (2) da mjesto nije tuđe, (3) da profesor nije u isto
-# vrijeme u drugoj grupi. Prazno mjesto = nema retka u Blokovi_termina ILI redak bez predmeta i profesora.
-# Vraćanje mjesta NE briše redak (pravilo: ne brisati retke u Sheetu) nego isprazni predmet i profesora.
+# 🗓️ RASPORED PREDMETA PO DATUMU (6.12.2026., PRELOG 2027 — Cakijeva skica iz bilježnice)
+# Jedan datum = najviše DVA predmeta za CIJELI program (npr. BIO + KEM, iduću nedjelju KEM + FIZ).
+# Učenici ostaju u svojoj učionici, profesori se sele: profesor jednog predmeta taj dan drži SVE grupe
+# programa, u svakoj jedan blok od 90 min. Raspored mjesta je fiksan (v. raspored_slotova_dana):
+#
+#              učionica B          učionica C
+#   12:00      P1 | P2             P2 | P1          (P1, P2 = predmeti abecedno, npr. BIO, KEM)
+#   16:00      P2 | P1             P1 | P2
+#
+# pa profesor P1 ide B 12:00 → C 13:45 → C 16:00 → B 17:45 i nikad nije na dva mjesta odjednom.
+# Profesor u portalu uzme "datum + svoj predmet"; aplikacija upiše njegove blokove u sve grupe i pazi
+# na kvotu predmeta (broj datuma s tim predmetom), na najviše 2 predmeta po datumu i na preklapanja.
+# Spremanje ide u Blokovi_termina (redak po grupi × datumu × bloku); prazno mjesto = redak bez predmeta.
+# Redci se NE brišu (pravilo: ne brisati retke u Sheetu) — mjesto se samo isprazni.
 # ------------------------------------------------------------------
 
-def mjesta_grupe(df_blokovi, grupa_id, datumi, vrijeme) -> list:
-    """Sva mjesta grupe: datum × blok. [{datum, blok, vrijeme, predmet, nastavnik, blok_id}], po datumu i bloku.
-    `vrijeme` = raspon termina grupe ('12:00-15:15'), dijeli se na blokove kao u adminu."""
-    vremena = vremena_blokova(vrijeme)
+STUPAC_NASTAVNICI_GRUPE = "nastavnici"      # Grupe: profesori s pristupom grupi (višepredmetni programi)
+
+
+def nastavnici_iz_teksta(tekst) -> list:
+    """'Ivan, Mirela;Ivica' / lista -> ['Ivan', 'Mirela', 'Ivica'] (redoslijed čuvan, bez duplikata)."""
+    if tekst is None:
+        return []
+    if isinstance(tekst, (list, tuple, set)):
+        dijelovi = [str(x) for x in tekst]
+    else:
+        try:
+            if pd.isna(tekst):
+                return []
+        except (TypeError, ValueError):
+            pass
+        dijelovi = re.split(r"[,;]", str(tekst))
     out = []
-    for d in datumi_iz_teksta(datumi):
-        postojeci = {b["blok"]: b for b in blokovi_grupe(df_blokovi, grupa_id, d)}
-        for i, vr in enumerate(vremena, start=1):
-            b = postojeci.get(i, {})
-            out.append({"datum": d, "blok": i, "vrijeme": b.get("vrijeme") or lijepo_vrijeme(vr),
-                        "predmet": b.get("predmet", ""), "nastavnik": b.get("nastavnik", ""),
-                        "blok_id": b.get("blok_id", "")})
+    for x in (d.strip() for d in dijelovi):
+        if x and x not in out:
+            out.append(x)
     return out
 
 
-def provjera_preuzimanja(df_blokovi, grupa_id, program, datum, blok: int, vrijeme_bloka, predmet,
-                         nastavnik) -> list:
-    """Zašto profesor NE smije uzeti to mjesto s tim predmetom ([] = smije). Čista funkcija (testovi)."""
-    greske = []
+def nastavnici_grupe(g) -> list:
+    """Svi profesori s pristupom grupi: redovni nastavnik + popis iz stupca "nastavnici"."""
+    g = g if g is not None else {}
+    return nastavnici_iz_teksta(nastavnici_iz_teksta(g.get("redovni_nastavnik"))
+                                + nastavnici_iz_teksta(g.get(STUPAC_NASTAVNICI_GRUPE)))
+
+
+def grupe_programa(df_grupe, program) -> list:
+    """Aktivne grupe programa, poredane kao u skici: po početku termina, pa po učionici.
+    [{grupa_id, vrijeme, ucionica, dan, nastavnici}]"""
+    program = str(program or "").strip().upper()
+    if df_grupe is None or getattr(df_grupe, "empty", True) or "program" not in df_grupe.columns:
+        return []
+    out = []
+    for _, g in df_grupe.iterrows():
+        if str(g.get("program", "")).strip().upper() != program:
+            continue
+        if str(g.get("aktivna", "")).strip().lower() != "da":
+            continue
+        out.append({"grupa_id": str(g.get("grupa_id", "")).strip(), "vrijeme": str(g.get("vrijeme", "")),
+                    "ucionica": oznaka_ucionice(g.get("ucionica", "")), "dan": str(g.get("dan", "")),
+                    "nastavnici": nastavnici_grupe(g)})
+    return sorted(out, key=lambda x: ((vrijeme_u_minute(x["vrijeme"]) or (0, 0))[0], x["ucionica"], x["grupa_id"]))
+
+
+def datumi_programa(df_grupe, program, razdoblja, praznici=None, otkazani=None) -> tuple:
+    """Svi datumi nastave programa (unija datuma njegovih aktivnih grupa): zadani popis ako ga grupa ima,
+    inače tjedni niz iz Prvi termin + Broj termina. Otkazani datumi (cijeli termin) otpadaju."""
+    out = set()
+    if df_grupe is None or getattr(df_grupe, "empty", True):
+        return ()
+    for g in grupe_programa(df_grupe, program):
+        red = df_grupe[df_grupe["grupa_id"].astype(str) == g["grupa_id"]].iloc[0]
+        od, _do, broj = razdoblje_grupe_upisa(red, razdoblja or {}, praznici or {})
+        blok = {"id": g["grupa_id"], "dan": g["dan"], "datum_od": od, "broj_termina": broj,
+                "datumi": datumi_grupe_upisa(g["grupa_id"], razdoblja)}
+        out |= set(datumi_termina_grupe(blok, praznici or {}, otkazani or {}))
+    return tuple(sorted(out))
+
+
+def raspored_slotova_dana(grupe: list, predmeti) -> list:
+    """Raspored jednog datuma po Cakijevoj skici. `grupe` iz grupe_programa, `predmeti` = 1 ili 2 predmeta.
+    Vrati [{grupa_id, blok, vrijeme, predmet}] za SVA mjesta (prazno mjesto ima predmet "").
+    Termini (12:00, 16:00 …) se broje redom t = 0, 1, …, učionice u terminu k = 0, 1, …;
+    (t + k) parno → [P1, P2], neparno → [P2, P1]. Jedan predmet: [P1, —] / [—, P1]."""
+    pr = sorted({str(x).strip().upper() for x in (predmeti or []) if str(x).strip()})[:2]
+    p1, p2 = (pr + ["", ""])[:2]
+    termini = []
+    for g in grupe:
+        poc = (vrijeme_u_minute(g["vrijeme"]) or (0, 0))[0]
+        if poc not in termini:
+            termini.append(poc)
+    brojac = {}
+    out = []
+    for g in grupe:
+        t = termini.index((vrijeme_u_minute(g["vrijeme"]) or (0, 0))[0])
+        k = brojac.get(t, 0)
+        brojac[t] = k + 1
+        red = [p1, p2] if (t + k) % 2 == 0 else [p2, p1]
+        for i, vr in enumerate(vremena_blokova(g["vrijeme"]), start=1):
+            out.append({"grupa_id": g["grupa_id"], "blok": i, "vrijeme": lijepo_vrijeme(vr),
+                        "predmet": red[i - 1] if i <= len(red) else ""})
+    return out
+
+
+def _termin_grupe(g) -> int:
+    """Početak termina grupe u minutama (12:00 → 720) — ključ za 'koji profesor drži koji termin'."""
+    return (vrijeme_u_minute(g["vrijeme"]) or (0, 0))[0]
+
+
+def termini_programa(grupe: list) -> list:
+    """Počeci termina programa redom, npr. [720, 960] za 12:00 i 16:00."""
+    return sorted({_termin_grupe(g) for g in grupe})
+
+
+def oznaka_termina(minute: int) -> str:
+    return f"{int(minute) // 60:02d}:{int(minute) % 60:02d}"
+
+
+def plan_programa(df_blokovi, grupe: list, datumi) -> dict:
+    """{datum: {predmet: {termin: nastavnik}}} — tko koji predmet drži kojeg datuma i u kojem terminu
+    (12:00 / 16:00). Fiziku npr. mogu istog datuma držati dvojica: jedan 12:00, drugi 16:00.
+    Termin bez profesora ima "" (predmet je u rasporedu, ali taj termin još nitko nije uzeo)."""
+    termin = {g["grupa_id"]: _termin_grupe(g) for g in grupe}
+    plan = {d: {} for d in datumi_iz_teksta(datumi)}
+    for gid, t in termin.items():
+        for b in blokovi_grupe(df_blokovi, gid):
+            if b["datum"] in plan and b["predmet"]:
+                po_t = plan[b["datum"]].setdefault(b["predmet"], {})
+                if b["nastavnik"] or t not in po_t:
+                    po_t[t] = b["nastavnik"] or po_t.get(t, "")
+    for dan in plan.values():                 # svaki predmet ima sve termine (i prazne)
+        for po_t in dan.values():
+            for t in termini_programa(grupe):
+                po_t.setdefault(t, "")
+    return plan
+
+
+def tekst_nastavnika(po_terminu: dict) -> str:
+    """{720: 'Ivan', 960: 'Marko'} → 'Ivan 12:00 · Marko 16:00'; isti svugdje → 'Ivan'."""
+    imena = {v for v in po_terminu.values()}
+    if len(imena) == 1:
+        return next(iter(imena)) or "slobodno"
+    return " · ".join(f"{v or 'slobodno'} {oznaka_termina(t)}" for t, v in sorted(po_terminu.items()))
+
+
+def stanje_kvota_programa(plan: dict, program) -> dict:
+    """{predmet: {kvota, rasporedjeno, ostalo}} — broji DATUME s predmetom (svaki datum = 1 blok po grupi)."""
+    out = {}
+    for predmet, kvota in kvote_programa(program).items():
+        n = sum(1 for d in plan.values() if predmet in d)
+        out[predmet] = {"kvota": kvota, "rasporedjeno": n, "ostalo": kvota - n}
+    return out
+
+
+def provjera_dana(df_blokovi, program, grupe: list, datumi, datum, predmet, nastavnik, termini=None) -> list:
+    """Zašto profesor NE smije uzeti `predmet` na `datum` u `termini` (None = svi termini) ([] = smije)."""
     d = _datum(datum)
     predmet = str(predmet or "").strip().upper()
     nastavnik = str(nastavnik or "").strip()
     kvote = kvote_programa(program)
     if not nastavnik:
-        greske.append("Nije poznato koji profesor uzima blok.")
+        return ["Nije poznato koji profesor uzima datum."]
     if predmet not in kvote:
-        greske.append(f"Predmet {predmet or '—'} nije u programu {program} ({', '.join(kvote) or 'nema kvota'}).")
-        return greske
-    if not d:
-        greske.append("Blok mora imati datum.")
-        return greske
-    blokovi = blokovi_grupe(df_blokovi, grupa_id)
-    isto = [b for b in blokovi if b["datum"] == d and b["blok"] == int(blok)]
-    if isto:
-        b = isto[0]
-        if b["nastavnik"] and b["nastavnik"] != nastavnik:
-            greske.append(f"Taj blok već drži {b['nastavnik']}.")
-        elif b["predmet"] and b["predmet"] != predmet and not b["nastavnik"]:
-            greske.append(f"Admin je taj blok odredio za {b['predmet']}.")
-    vec = sum(1 for b in blokovi if b["predmet"] == predmet and not (b["datum"] == d and b["blok"] == int(blok)))
-    if vec >= kvote[predmet]:
-        greske.append(f"{predmet} u ovoj grupi već ima svih {kvote[predmet]} blokova — kvota je popunjena.")
-    moje_min = vrijeme_u_minute(vrijeme_bloka)
+        return [f"Predmet {predmet or '—'} nije u programu {program} ({', '.join(kvote) or 'nema kvota'})."]
+    popis = datumi_iz_teksta(datumi)
+    if not d or d not in popis:
+        return ["Taj datum nije u rasporedu programa."]
+    if not grupe:
+        return ["Program nema aktivnih grupa."]
+    svi_t = termini_programa(grupe)
+    termini = [t for t in (termini or svi_t) if t in svi_t]
+    if not termini:
+        return ["Odaberite termin."]
+    greske = []
+    dopusteni = set().union(*[set(g["nastavnici"]) for g in grupe])
+    if dopusteni and nastavnik not in dopusteni:
+        greske.append(f"{nastavnik} nema pristup programu {program} — admin ga dodaje u Profesori programa.")
+    plan = plan_programa(df_blokovi, grupe, popis)
+    dan = plan.get(d, {})
+    po_t = dan.get(predmet, {})
+    zauzeto = {t: po_t[t] for t in termini if po_t.get(t) and po_t[t] != nastavnik}
+    if zauzeto:
+        greske.append(f"{predmet} {d:%d.%m.} već drži " + ", ".join(f"{v} ({oznaka_termina(t)})"
+                                                                  for t, v in zauzeto.items()) + ".")
+    elif all(po_t.get(t) == nastavnik for t in termini):
+        greske.append(f"Taj datum već imate ({predmet}).")
+    drugi = [x for x in dan if x != predmet]
+    if predmet not in dan and len(drugi) >= 2:
+        greske.append(f"{d:%d.%m.} već ima dva predmeta ({' + '.join(sorted(drugi))}).")
+    for x in drugi:
+        if any(dan[x].get(t) == nastavnik for t in termini):
+            greske.append(f"{d:%d.%m.} u tom terminu već držite {x}.")
+    vec = sum(1 for dd, pp in plan.items() if dd != d and predmet in pp)
+    if predmet not in dan and vec >= kvote[predmet]:
+        greske.append(f"{predmet} već ima svih {kvote[predmet]} datuma — kvota je popunjena.")
+    # preklapanje s blokovima u grupama IZVAN ovog programa
+    gids = {g["grupa_id"] for g in grupe}
+    termin_g = {g["grupa_id"]: _termin_grupe(g) for g in grupe}
+    moji = [x for x in raspored_slotova_dana(grupe, list(dan) + [predmet])
+            if x["predmet"] == predmet and termin_g[x["grupa_id"]] in termini]
     for b in blokovi_nastavnika(df_blokovi, nastavnik, d):
-        if (b["grupa_id"], b["blok"]) == (str(grupa_id), int(blok)):
+        if b["grupa_id"] in gids:
             continue
-        if vremena_se_preklapaju(vrijeme_u_minute(b["vrijeme"]), moje_min):
-            greske.append(f"U to vrijeme ({b['vrijeme']}) već držite {b['predmet']} u drugoj grupi.")
+        if any(vremena_se_preklapaju(vrijeme_u_minute(b["vrijeme"]), vrijeme_u_minute(m["vrijeme"])) for m in moji):
+            greske.append(f"{d:%d.%m.} u {b['vrijeme']} već držite {b['predmet']} u drugom programu.")
+            break
     return greske
 
 
-def preuzmi_mjesto(sheet, grupa_id, program, datum, blok: int, vrijeme_bloka, predmet, nastavnik) -> str:
-    """Profesor uzima mjesto i upisuje svoj predmet. Provjera se radi na SVJEŽE pročitanom tabu
-    (dvojica mogu kliknuti u isto vrijeme). ValueError s razlogom ako ne smije. Vrati blok_id."""
+def postavi_dan(sheet, grupe: list, datum, plan_dana: dict) -> int:
+    """Upiše raspored jednog datuma za sve grupe programa. plan_dana = {predmet: {termin: nastavnik}}
+    (ili {predmet: 'ime'} = isti profesor u svim terminima) → mjesta po skici.
+    Postojeći redak (grupa × datum × blok) se ažurira, nov se doda; mjesto bez predmeta se isprazni.
+    Jedno čitanje taba, jedan batch upis i jedan append. Vrati broj upisanih mjesta."""
+    d = _datum(datum)
+    if not d:
+        raise ValueError("Blok mora imati datum.")
+    cist = {}
+    for k, v in (plan_dana or {}).items():
+        if not str(k).strip():
+            continue
+        cist[str(k).strip().upper()] = ({int(t): str(n or "").strip() for t, n in v.items()} if isinstance(v, dict)
+                                        else {t: str(v or "").strip() for t in termini_programa(grupe)})
+    if len(cist) > 2:
+        raise ValueError("Najviše dva predmeta po datumu.")
+    termin_g = {g["grupa_id"]: _termin_grupe(g) for g in grupe}
+    postavi_tab_blokova(sheet)
+    ws = sheet.worksheet(BLOKOVI_TAB)
+    headers = ws.row_values(1)
+    df = _load_worksheet_df(ws)
+    ids = [str(x) for x in df["blok_id"]] if "blok_id" in df.columns else []
+    sada = sada_zagreb().strftime("%Y-%m-%d %H:%M")
+    izmjene, novi, n = [], [], 0
+    for m in raspored_slotova_dana(grupe, list(cist)):
+        nast = cist.get(m["predmet"], {}).get(termin_g[m["grupa_id"]], "") if m["predmet"] else ""
+        polja = {"grupa_id": m["grupa_id"], "datum": d.isoformat(), "blok": m["blok"], "vrijeme": m["vrijeme"],
+                 "predmet": m["predmet"], "nastavnik": nast, "azurirano": sada}
+        postojeci = [b for b in blokovi_grupe(df, m["grupa_id"], d) if b["blok"] == m["blok"]]
+        if postojeci:
+            red = ids.index(str(postojeci[0]["blok_id"])) + 2
+            n += 1
+            for naziv, v in polja.items():
+                if naziv in headers:
+                    izmjene.append({"range": gspread.utils.rowcol_to_a1(red, headers.index(naziv) + 1),
+                                    "values": [[v]]})
+        elif m["predmet"]:
+            n += 1
+            novi.append([{"blok_id": _id("BL-"), "event_id": "", **polja}.get(h, "") for h in headers])
+    if izmjene:
+        ws.batch_update(izmjene, raw=True)
+    if novi:
+        ws.append_rows(novi, value_input_option="RAW")
+    return n
+
+
+def preuzmi_dan(sheet, df_grupe, program, datumi, datum, predmet, nastavnik, termini=None) -> None:
+    """Profesor uzima `predmet` na `datum` za cijeli program, u svim terminima ili samo u `termini`
+    (npr. [960] = samo 16:00 — drugi fizičar drži 12:00). Provjera na SVJEŽE pročitanom tabu.
+    ValueError s razlogom ako ne smije."""
     postavi_tab_blokova(sheet)
     df = _load_worksheet_df(sheet.worksheet(BLOKOVI_TAB))
-    greske = provjera_preuzimanja(df, grupa_id, program, datum, blok, vrijeme_bloka, predmet, nastavnik)
+    grupe = grupe_programa(df_grupe, program)
+    greske = provjera_dana(df, program, grupe, datumi, datum, predmet, nastavnik, termini)
     if greske:
         raise ValueError(" ".join(greske))
-    return upisi_blok(sheet, grupa_id, datum, blok, vrijeme_bloka, predmet, nastavnik)
+    d = _datum(datum)
+    predmet = str(predmet).strip().upper()
+    dan = plan_programa(df, grupe, [d]).get(d, {})
+    po_t = dan.setdefault(predmet, {t: "" for t in termini_programa(grupe)})
+    for t in (termini or termini_programa(grupe)):
+        po_t[int(t)] = str(nastavnik).strip()
+    postavi_dan(sheet, grupe, d, dan)
 
 
-def vrati_mjesto(sheet, blok_id: str, nastavnik: str) -> None:
-    """Profesor vraća svoje mjesto: isprazne se predmet i profesor (redak ostaje, ne briše se), pa
-    mjesto i kvota tog predmeta postaju opet slobodni."""
-    ws = sheet.worksheet(BLOKOVI_TAB)
-    df = _load_worksheet_df(ws)
-    red = df[df["blok_id"].astype(str) == str(blok_id)] if "blok_id" in df.columns else df.iloc[0:0]
-    if red.empty:
-        raise ValueError("Blok nije pronađen — osvježi stranicu.")
-    if _blok_iz_retka(red.iloc[0])["nastavnik"] != str(nastavnik or "").strip():
-        raise ValueError("Možete vratiti samo svoj blok.")
-    _azuriraj_polja(ws, _red_bloka(ws, blok_id),
-                    {"predmet": "", "nastavnik": "", "azurirano": sada_zagreb().strftime("%Y-%m-%d %H:%M")},
-                    ws.row_values(1))
+def vrati_dan(sheet, df_grupe, program, datum, predmet, nastavnik) -> None:
+    """Profesor vraća svoj datum (sve svoje termine tog predmeta). Ako taj predmet tog datuma više nitko
+    ne drži, predmet nestaje s datuma, a drugi predmet se po potrebi premjesti na mjesta za jedan predmet."""
+    postavi_tab_blokova(sheet)
+    df = _load_worksheet_df(sheet.worksheet(BLOKOVI_TAB))
+    grupe = grupe_programa(df_grupe, program)
+    d = _datum(datum)
+    predmet = str(predmet or "").strip().upper()
+    nastavnik = str(nastavnik or "").strip()
+    dan = plan_programa(df, grupe, [d]).get(d, {})
+    po_t = dan.get(predmet, {})
+    if nastavnik not in po_t.values():
+        raise ValueError("Možete vratiti samo svoj datum.")
+    for t in [t for t, v in po_t.items() if v == nastavnik]:
+        po_t[t] = ""
+    if not any(po_t.values()):
+        dan.pop(predmet)
+    postavi_dan(sheet, grupe, d, dan)
 
 
 def upisi_event_id_bloka(sheet, blok_id: str, event_id: str) -> None:
