@@ -480,10 +480,11 @@ def kreiraj_grupu(sheet, program, dan, vrijeme, ucionica, kapacitet, tip, aktivn
     6.12.2026.: `nastavnici` = profesori s pristupom (višepredmetni programi, npr. PRELOG: dva fizičara,
     biologinja, kemičar) — tada se stupac "nastavnici" po potrebi doda na desni kraj taba."""
     popis = nastavnici_iz_teksta(nastavnici)
-    if popis:
-        _osiguraj_tab_stupce(sheet, "Grupe", [STUPAC_NASTAVNICI_GRUPE])
     ws = sheet.worksheet("Grupe")
     headers = ws.row_values(1)
+    if popis and STUPAC_NASTAVNICI_GRUPE not in headers:
+        # zaglavlje je zaštićeno — ne pokušavamo ga mijenjati (APIError 400), a grupu bez popisa ne stvaramo
+        raise ValueError(PORUKA_STUPAC_NASTAVNICI.replace("**", ""))
     grupa_id = "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
     vrijednosti = {
         "grupa_id": grupa_id, "program": program, "dan": dan, "vrijeme": vrijeme, "ucionica": ucionica,
@@ -6183,6 +6184,16 @@ def obrisi_blok(sheet, blok_id: str) -> None:
 
 STUPAC_NASTAVNICI_GRUPE = "nastavnici"      # Grupe: profesori s pristupom grupi (višepredmetni programi)
 
+# 6.12.2026. (18:36): zaglavlje taba Grupe je ZAŠTIĆENO (smije ga mijenjati samo info@cakipoduka.com),
+# pa aplikacija ne može sama dodati stupac — to Caki napravi jednom ručno. Poruka je ista u adminu i ovdje.
+PORUKA_STUPAC_NASTAVNICI = ("U tabu **Grupe** nema stupca **nastavnici**. Zaglavlje taba je zaštićeno, pa ga "
+                            "aplikacija ne može sama dodati: otvori Sheet „CAKI CRM — Prijave i baza” → tab Grupe → "
+                            "u prvu praznu ćeliju prvog retka (sada **L1**) upiši `nastavnici` i osvježi stranicu.")
+
+# Termini PRELOG-a (Cakijev naziv: BLOK = 4 školska sata; dijete dolazi na Blok 1 ILI Blok 2).
+# Svaki blok ima dva SATA po 90 min (12:00-13:30 i 13:45-15:15), svaki sat drugi predmet.
+PRELOG_BLOKOVI = {"Blok 1": "12:00-15:15", "Blok 2": "16:00-19:15"}
+
 
 def nastavnici_iz_teksta(tekst) -> list:
     """'Ivan, Mirela;Ivica' / lista -> ['Ivan', 'Mirela', 'Ivica'] (redoslijed čuvan, bez duplikata)."""
@@ -6283,6 +6294,13 @@ def oznaka_termina(minute: int) -> str:
     return f"{int(minute) // 60:02d}:{int(minute) % 60:02d}"
 
 
+def naziv_termina(minute: int, termini) -> str:
+    """720 uz termine [720, 960] → 'Blok 1 (12:00)' — Cakijev naziv za 4-satni termin grupe."""
+    termini = sorted(int(t) for t in termini)
+    i = termini.index(int(minute)) + 1 if int(minute) in termini else 0
+    return f"Blok {i} ({oznaka_termina(minute)})" if i else oznaka_termina(minute)
+
+
 def plan_programa(df_blokovi, grupe: list, datumi) -> dict:
     """{datum: {predmet: {termin: nastavnik}}} — tko koji predmet drži kojeg datuma i u kojem terminu
     (12:00 / 16:00). Fiziku npr. mogu istog datuma držati dvojica: jedan 12:00, drugi 16:00.
@@ -6303,11 +6321,11 @@ def plan_programa(df_blokovi, grupe: list, datumi) -> dict:
 
 
 def tekst_nastavnika(po_terminu: dict) -> str:
-    """{720: 'Ivan', 960: 'Marko'} → 'Ivan 12:00 · Marko 16:00'; isti svugdje → 'Ivan'."""
+    """{720: 'Ivan', 960: 'Marko'} → 'Ivan (Blok 1) · Marko (Blok 2)'; isti svugdje → 'Ivan'."""
     imena = {v for v in po_terminu.values()}
     if len(imena) == 1:
         return next(iter(imena)) or "slobodno"
-    return " · ".join(f"{v or 'slobodno'} {oznaka_termina(t)}" for t, v in sorted(po_terminu.items()))
+    return " · ".join(f"{v or 'slobodno'} (Blok {i})" for i, (_t, v) in enumerate(sorted(po_terminu.items()), 1))
 
 
 def stanje_kvota_programa(plan: dict, program) -> dict:
@@ -6337,7 +6355,7 @@ def provjera_dana(df_blokovi, program, grupe: list, datumi, datum, predmet, nast
     svi_t = termini_programa(grupe)
     termini = [t for t in (termini or svi_t) if t in svi_t]
     if not termini:
-        return ["Odaberite termin."]
+        return ["Odaberite blok."]
     greske = []
     dopusteni = set().union(*[set(g["nastavnici"]) for g in grupe])
     if dopusteni and nastavnik not in dopusteni:
@@ -6347,7 +6365,7 @@ def provjera_dana(df_blokovi, program, grupe: list, datumi, datum, predmet, nast
     po_t = dan.get(predmet, {})
     zauzeto = {t: po_t[t] for t in termini if po_t.get(t) and po_t[t] != nastavnik}
     if zauzeto:
-        greske.append(f"{predmet} {d:%d.%m.} već drži " + ", ".join(f"{v} ({oznaka_termina(t)})"
+        greske.append(f"{predmet} {d:%d.%m.} već drži " + ", ".join(f"{v} ({naziv_termina(t, svi_t)})"
                                                                   for t, v in zauzeto.items()) + ".")
     elif all(po_t.get(t) == nastavnik for t in termini):
         greske.append(f"Taj datum već imate ({predmet}).")
@@ -6356,7 +6374,7 @@ def provjera_dana(df_blokovi, program, grupe: list, datumi, datum, predmet, nast
         greske.append(f"{d:%d.%m.} već ima dva predmeta ({' + '.join(sorted(drugi))}).")
     for x in drugi:
         if any(dan[x].get(t) == nastavnik for t in termini):
-            greske.append(f"{d:%d.%m.} u tom terminu već držite {x}.")
+            greske.append(f"{d:%d.%m.} u tom bloku već držite {x}.")
     vec = sum(1 for dd, pp in plan.items() if dd != d and predmet in pp)
     if predmet not in dan and vec >= kvote[predmet]:
         greske.append(f"{predmet} već ima svih {kvote[predmet]} datuma — kvota je popunjena.")
