@@ -5007,7 +5007,25 @@ UCIONICE_UPISI_OPCIJE = ["Učionica A", "Učionica B", "Učionica C", "Online"]
 GRUPA_ARHIVA = "arhiva"            # Grupe.aktivna = "arhiva": skrivena svima, ne zauzima učionicu
 RAZDOBLJA_TAB = "Razdoblja_termina"
 STUPCI_RAZDOBLJA = ["kljuc", "datum_od", "broj_termina", "datum_do", "zadnje_azurirano"]
+# 6.12.2026.: ZADANI POPIS DATUMA (stupac "datumi", npr. "2027-01-17,2027-01-24,...") — za grupe koje NE
+# idu svaki tjedan (PRELOG 2027: dugi i kratki se izmjenjuju po nedjeljama u istim učionicama).
+# Kad je popis upisan, on JE raspored grupe: prvi/zadnji termin, broj termina, zauzetost učionica,
+# provjera preklapanja i plan za kalendar idu po njemu. Praznici ga NE režu — datum je izabran
+# ručno (npr. 30.5.2027. Dan državnosti radi se po Cakijevoj odluci 6.12.2026.).
+# Stupac se dodaje na DESNI kraj postojećeg taba, pa stari zapis (A–E) ostaje netaknut.
+STUPAC_DATUMI_RAZDOBLJA = "datumi"
 STARI_RAZDOBLJA_TAB = "Razdoblja_programa"     # prva verzija (samo 'MATURA' od–do) — čita se kao rezerva
+
+# Prijedlog izmjeničnih nedjelja za PRELOG 2027 (Cakijev navod i odluka 6.12.2026.): dugi 12 dolazaka od
+# 17.1., kratki 9 dolazaka od 7.3., nikad ista nedjelja, svi do 13.6. Uskrs 28.3. se preskače, 30.5. se radi.
+# Od 17.1. do 13.6. ima 22 nedjelje − Uskrs = 21 = 12 + 9, dakle NEMA rezervne nedjelje.
+# Ovo je samo PRIJEDLOG za gumb u adminu — stvarni raspored je ono što se spremi u stupac "datumi".
+PRIJEDLOG_PRELOG_2027 = {
+    "PRELOG-DUGI": ["2027-01-17", "2027-01-24", "2027-01-31", "2027-02-07", "2027-02-14", "2027-02-21",
+                    "2027-02-28", "2027-03-14", "2027-04-04", "2027-05-02", "2027-05-23", "2027-06-13"],
+    "PRELOG-KRATKI": ["2027-03-07", "2027-03-21", "2027-04-11", "2027-04-18", "2027-04-25", "2027-05-09",
+                      "2027-05-16", "2027-05-30", "2027-06-06"],
+}
 PRAZNICI_TAB = "Praznici"
 STUPCI_PRAZNIKA = ["datum", "naziv"]
 TRAJANJE_BEZ_KRAJA_MIN = 90        # "17:00" bez završetka → pretpostavi 90 min
@@ -5170,11 +5188,37 @@ def datumi_termina(datum_od, dan: str, broj: int, praznici=None) -> tuple:
     return datumi, preskoceni
 
 
+def datumi_iz_teksta(tekst) -> tuple:
+    """'2027-01-17, 17.01.2027., ...' / lista datuma -> sortirana tuple jedinstvenih datuma; () = nema popisa.
+    Neispravni dijelovi se tiho preskaču (Sheet može vratiti i prazne ćelije)."""
+    if tekst is None:
+        return ()
+    if isinstance(tekst, (list, tuple, set, frozenset)):
+        dijelovi = list(tekst)
+    else:
+        try:
+            if pd.isna(tekst):
+                return ()
+        except (TypeError, ValueError):
+            pass
+        dijelovi = re.split(r"[,;\s]+", str(tekst))
+    return tuple(sorted({d for d in (u_datum(x) for x in dijelovi) if d}))
+
+
+def tekst_datuma(datumi) -> str:
+    """tuple datuma -> '2027-01-17,2027-01-24' (format za Sheet; ISO da se ne miješa s decimalnim zarezom)."""
+    return ",".join(d.isoformat() for d in datumi_iz_teksta(datumi))
+
+
 def razdoblje_iz_zapisa(zapis, dan: str, praznici=None) -> tuple:
-    """zapis = {"od", "broj", "do"} -> (od, do) za grupu koja je na dan `dan`.
-    Ako su upisani početak i broj termina, kraj = datum zadnjeg termina (praznici preskočeni)."""
+    """zapis = {"od", "broj", "do"[, "datumi"]} -> (od, do) za grupu koja je na dan `dan`.
+    Zadani popis datuma (6.12.2026.) ima prednost: (prvi, zadnji) datum s popisa.
+    Inače, ako su upisani početak i broj termina, kraj = datum zadnjeg termina (praznici preskočeni)."""
     if not zapis:
         return None, None
+    datumi = datumi_iz_teksta(zapis.get("datumi"))
+    if datumi:
+        return datumi[0], datumi[-1]
     od, broj = u_datum(zapis.get("od")), u_broj(zapis.get("broj"))
     if od and broj:
         datumi, _ = datumi_termina(od, dan, broj, praznici)
@@ -5184,11 +5228,32 @@ def razdoblje_iz_zapisa(zapis, dan: str, praznici=None) -> tuple:
 
 
 def blok_aktivan_u_tjednu(blok: dict, ponedjeljak: date) -> bool:
+    datumi = datumi_iz_teksta(blok.get("datumi"))
+    if datumi:
+        return any(ponedjeljak <= d <= ponedjeljak + timedelta(days=6) for d in datumi)
     return razdoblja_se_preklapaju(blok.get("datum_od"), blok.get("datum_do"), ponedjeljak, ponedjeljak + timedelta(days=6))
 
 
 def blok_aktivan_na_datum(blok: dict, d: date) -> bool:
+    """Održava li se termin tog datuma. Grupa sa zadanim popisom datuma (izmjenične nedjelje) samo na
+    datume s popisa — tjedan između je slobodan; ostale po razdoblju od–do."""
+    datumi = datumi_iz_teksta(blok.get("datumi"))
+    if datumi:
+        return u_datum(d) in datumi
     return razdoblja_se_preklapaju(blok.get("datum_od"), blok.get("datum_do"), d, d)
+
+
+def razdoblja_blokova_se_preklapaju(a: dict, b: dict) -> bool:
+    """Dijele li dva termina barem jedan datum. Ako obje grupe imaju zadani popis datuma, gleda se presjek
+    popisa (PRELOG dugi i kratki u istoj učionici se NE sukobljavaju jer nikad nisu iste nedjelje);
+    ako ga ima jedna, gleda se pada li koji njezin datum u razdoblje druge; inače staro pravilo od–do."""
+    da, db = datumi_iz_teksta(a.get("datumi")), datumi_iz_teksta(b.get("datumi"))
+    if da and db:
+        return bool(set(da) & set(db))
+    if da or db:
+        popis, drugi = (da, b) if da else (db, a)
+        return any(razdoblja_se_preklapaju(d, d, drugi.get("datum_od"), drugi.get("datum_do")) for d in popis)
+    return razdoblja_se_preklapaju(a.get("datum_od"), a.get("datum_do"), b.get("datum_od"), b.get("datum_do"))
 
 
 def tekst_razdoblja(od, do, broj=0) -> str:
@@ -5227,8 +5292,30 @@ def ucitaj_razdoblja(sheet) -> dict:
             k = str(r.get("kljuc", "")).strip()
             if k:
                 out[k] = {"od": u_datum(r.get("datum_od")), "broj": u_broj(r.get("broj_termina")),
-                          "do": u_datum(r.get("datum_do"))}
+                          "do": u_datum(r.get("datum_do")),
+                          "datumi": datumi_iz_teksta(r.get(STUPAC_DATUMI_RAZDOBLJA))}
     return out
+
+
+def spremi_datume_razdoblja(sheet, kljuc: str, datumi) -> tuple:
+    """6.12.2026.: spremi ZADANI POPIS DATUMA grupe (izmjenične nedjelje). Prazan popis = briše popis i grupa
+    se vraća na "prvi termin + broj termina". Uz popis se u A–E upišu i prvi datum / broj / zadnji datum,
+    da i tko ne zna za stupac "datumi" vidi ispravan raspon. Vrati spremljene datume."""
+    popis = datumi_iz_teksta(datumi)
+    kljuc = str(kljuc).strip()
+    if popis:
+        spremi_razdoblje(sheet, kljuc, popis[0], len(popis), popis[-1])
+    _osiguraj_tab(sheet, RAZDOBLJA_TAB, STUPCI_RAZDOBLJA)
+    _osiguraj_tab_stupce(sheet, RAZDOBLJA_TAB, STUPCI_RAZDOBLJA + [STUPAC_DATUMI_RAZDOBLJA])
+    ws = sheet.worksheet(RAZDOBLJA_TAB)
+    kljucevi = [str(k).strip() for k in ws.col_values(1)]
+    if kljuc not in kljucevi[1:]:
+        return popis            # nema retka i nema popisa — nema se što brisati
+    red = kljucevi.index(kljuc) + 1
+    stupac = ws.row_values(1).index(STUPAC_DATUMI_RAZDOBLJA) + 1
+    ws.update(range_name=gspread.utils.rowcol_to_a1(red, stupac), values=[[tekst_datuma(popis)]],
+              value_input_option="RAW")
+    return popis
 
 
 def spremi_razdoblje(sheet, kljuc: str, datum_od, broj_termina=0, datum_do=None) -> None:
@@ -5285,7 +5372,13 @@ def razdoblje_grupe_upisa(g, razdoblja: dict, praznici=None) -> tuple:
     gid = str(g.get("grupa_id", "")).strip()
     zapis = (razdoblja or {}).get(gid) or {"od": g.get("datum_od"), "broj": 0, "do": g.get("datum_do")}
     od, do = razdoblje_iz_zapisa(zapis, str(g.get("dan", "")).strip(), praznici)
-    return od, do, u_broj(zapis.get("broj"))
+    datumi = datumi_iz_teksta(zapis.get("datumi"))
+    return od, do, (len(datumi) if datumi else u_broj(zapis.get("broj")))
+
+
+def datumi_grupe_upisa(grupa_id, razdoblja: dict) -> tuple:
+    """Zadani popis datuma grupe (6.12.2026.); () = grupa ide svaki tjedan po razdoblju."""
+    return datumi_iz_teksta(((razdoblja or {}).get(str(grupa_id or "").strip()) or {}).get("datumi"))
 
 
 def razdoblje_kante_mature(kanta: dict, razdoblja: dict, praznici=None) -> tuple:
@@ -5323,7 +5416,8 @@ def blokovi_zauzetosti(df_grupe, df_raspored_matura=None, razdoblja: dict | None
                         "ucionica": uc, "kapacitet": kapacitet_ucionice_centra(uc),
                         "oznaka": str(g.get("program", "")).strip(),
                         "profesor": str(g.get("redovni_nastavnik", "") or "").strip(),
-                        "datum_od": od, "datum_do": do, "broj_termina": broj, "broj_ucenika": None})
+                        "datum_od": od, "datum_do": do, "broj_termina": broj, "broj_ucenika": None,
+                        "datumi": datumi_grupe_upisa(g.get("grupa_id"), razdoblja)})
     for k in matura_kante(df_raspored_matura):
         uc = oznaka_ucionice(k["ucionica"])
         if not uc:
@@ -5349,7 +5443,7 @@ def sukobi_bloka(blok: dict, blokovi: list) -> list:
             continue
         if not vremena_se_preklapaju(b["minute"], blok.get("minute")):
             continue
-        if not razdoblja_se_preklapaju(b["datum_od"], b["datum_do"], blok.get("datum_od"), blok.get("datum_do")):
+        if not razdoblja_blokova_se_preklapaju(b, blok):
             continue
         out.append(b)
     return out
@@ -5441,14 +5535,16 @@ def html_tjedne_mreze(blokovi: list, ponedjeljak: date | None = None, javno: boo
 
 
 def blok_iz_unosa_grupe(grupa_id, dan, vrijeme, ucionica, program="", profesor="", datum_od=None, broj_termina=0,
-                        praznici=None) -> dict:
-    """Blok za provjeru PRIJE spremanja nove/izmijenjene grupe Upisa (kraj se računa iz broja termina)."""
+                        praznici=None, datumi=None) -> dict:
+    """Blok za provjeru PRIJE spremanja nove/izmijenjene grupe Upisa (kraj se računa iz broja termina).
+    `datumi` = zadani popis datuma grupe (6.12.2026.) — tada vrijedi popis, ne početak + broj."""
     uc = oznaka_ucionice(ucionica)
-    od, do = razdoblje_iz_zapisa({"od": datum_od, "broj": broj_termina}, dan, praznici)
+    popis = datumi_iz_teksta(datumi)
+    od, do = razdoblje_iz_zapisa({"od": datum_od, "broj": broj_termina, "datumi": popis}, dan, praznici)
     return {"izvor": "UPISI", "id": str(grupa_id or "__nova__"), "dan": dan, "vrijeme": lijepo_vrijeme(vrijeme),
             "minute": vrijeme_u_minute(vrijeme), "ucionica": uc, "kapacitet": kapacitet_ucionice_centra(uc),
             "oznaka": program, "profesor": profesor, "datum_od": od, "datum_do": do,
-            "broj_termina": u_broj(broj_termina), "broj_ucenika": None}
+            "broj_termina": len(popis) if popis else u_broj(broj_termina), "broj_ucenika": None, "datumi": popis}
 
 
 def provjeri_grupu_upisa(blok: dict, blokovi: list) -> list:
@@ -5845,6 +5941,11 @@ def datumi_termina_grupe(blok: dict, praznici=None, otkazani=None, od=None, do=N
     dan = str(blok.get("dan", "") or "")
     if dan not in DANI_U_TJEDNU:
         return []
+    popis = datumi_iz_teksta(blok.get("datumi"))
+    if popis:
+        # 6.12.2026.: zadani popis datuma — praznici ga ne režu (datum je izabran ručno), a otkazani
+        # datum samo otpadne; "nadoknada" se kod popisa radi tako da admin doda novi datum na popis.
+        return [x for x in popis if x not in moji]
     broj = u_broj(blok.get("broj_termina")) or 0
     if broj and blok.get("datum_od"):
         # {**a, **b} a ne dict(a, **b): ključevi su datumi, ne stringovi.
@@ -6054,6 +6155,92 @@ def otpusti_blok(sheet, blok_id: str, nastavnik: str = "") -> None:
 def obrisi_blok(sheet, blok_id: str) -> None:
     ws = sheet.worksheet(BLOKOVI_TAB)
     ws.delete_rows(_red_bloka(ws, blok_id))
+
+
+# ------------------------------------------------------------------
+# 🙋 PROFESOR SAM BIRA BLOK I PREDMET (6.12.2026., PRELOG 2027)
+# Admin više ne mora unaprijed upisati predmet po bloku: grupa ima popis datuma (izmjenične nedjelje),
+# svaki datum ima 2 bloka, a profesor u portalu uzme prazno mjesto i kaže koji predmet drži.
+# Aplikacija pazi na (1) kvotu predmeta u grupi, (2) da mjesto nije tuđe, (3) da profesor nije u isto
+# vrijeme u drugoj grupi. Prazno mjesto = nema retka u Blokovi_termina ILI redak bez predmeta i profesora.
+# Vraćanje mjesta NE briše redak (pravilo: ne brisati retke u Sheetu) nego isprazni predmet i profesora.
+# ------------------------------------------------------------------
+
+def mjesta_grupe(df_blokovi, grupa_id, datumi, vrijeme) -> list:
+    """Sva mjesta grupe: datum × blok. [{datum, blok, vrijeme, predmet, nastavnik, blok_id}], po datumu i bloku.
+    `vrijeme` = raspon termina grupe ('12:00-15:15'), dijeli se na blokove kao u adminu."""
+    vremena = vremena_blokova(vrijeme)
+    out = []
+    for d in datumi_iz_teksta(datumi):
+        postojeci = {b["blok"]: b for b in blokovi_grupe(df_blokovi, grupa_id, d)}
+        for i, vr in enumerate(vremena, start=1):
+            b = postojeci.get(i, {})
+            out.append({"datum": d, "blok": i, "vrijeme": b.get("vrijeme") or lijepo_vrijeme(vr),
+                        "predmet": b.get("predmet", ""), "nastavnik": b.get("nastavnik", ""),
+                        "blok_id": b.get("blok_id", "")})
+    return out
+
+
+def provjera_preuzimanja(df_blokovi, grupa_id, program, datum, blok: int, vrijeme_bloka, predmet,
+                         nastavnik) -> list:
+    """Zašto profesor NE smije uzeti to mjesto s tim predmetom ([] = smije). Čista funkcija (testovi)."""
+    greske = []
+    d = _datum(datum)
+    predmet = str(predmet or "").strip().upper()
+    nastavnik = str(nastavnik or "").strip()
+    kvote = kvote_programa(program)
+    if not nastavnik:
+        greske.append("Nije poznato koji profesor uzima blok.")
+    if predmet not in kvote:
+        greske.append(f"Predmet {predmet or '—'} nije u programu {program} ({', '.join(kvote) or 'nema kvota'}).")
+        return greske
+    if not d:
+        greske.append("Blok mora imati datum.")
+        return greske
+    blokovi = blokovi_grupe(df_blokovi, grupa_id)
+    isto = [b for b in blokovi if b["datum"] == d and b["blok"] == int(blok)]
+    if isto:
+        b = isto[0]
+        if b["nastavnik"] and b["nastavnik"] != nastavnik:
+            greske.append(f"Taj blok već drži {b['nastavnik']}.")
+        elif b["predmet"] and b["predmet"] != predmet and not b["nastavnik"]:
+            greske.append(f"Admin je taj blok odredio za {b['predmet']}.")
+    vec = sum(1 for b in blokovi if b["predmet"] == predmet and not (b["datum"] == d and b["blok"] == int(blok)))
+    if vec >= kvote[predmet]:
+        greske.append(f"{predmet} u ovoj grupi već ima svih {kvote[predmet]} blokova — kvota je popunjena.")
+    moje_min = vrijeme_u_minute(vrijeme_bloka)
+    for b in blokovi_nastavnika(df_blokovi, nastavnik, d):
+        if (b["grupa_id"], b["blok"]) == (str(grupa_id), int(blok)):
+            continue
+        if vremena_se_preklapaju(vrijeme_u_minute(b["vrijeme"]), moje_min):
+            greske.append(f"U to vrijeme ({b['vrijeme']}) već držite {b['predmet']} u drugoj grupi.")
+    return greske
+
+
+def preuzmi_mjesto(sheet, grupa_id, program, datum, blok: int, vrijeme_bloka, predmet, nastavnik) -> str:
+    """Profesor uzima mjesto i upisuje svoj predmet. Provjera se radi na SVJEŽE pročitanom tabu
+    (dvojica mogu kliknuti u isto vrijeme). ValueError s razlogom ako ne smije. Vrati blok_id."""
+    postavi_tab_blokova(sheet)
+    df = _load_worksheet_df(sheet.worksheet(BLOKOVI_TAB))
+    greske = provjera_preuzimanja(df, grupa_id, program, datum, blok, vrijeme_bloka, predmet, nastavnik)
+    if greske:
+        raise ValueError(" ".join(greske))
+    return upisi_blok(sheet, grupa_id, datum, blok, vrijeme_bloka, predmet, nastavnik)
+
+
+def vrati_mjesto(sheet, blok_id: str, nastavnik: str) -> None:
+    """Profesor vraća svoje mjesto: isprazne se predmet i profesor (redak ostaje, ne briše se), pa
+    mjesto i kvota tog predmeta postaju opet slobodni."""
+    ws = sheet.worksheet(BLOKOVI_TAB)
+    df = _load_worksheet_df(ws)
+    red = df[df["blok_id"].astype(str) == str(blok_id)] if "blok_id" in df.columns else df.iloc[0:0]
+    if red.empty:
+        raise ValueError("Blok nije pronađen — osvježi stranicu.")
+    if _blok_iz_retka(red.iloc[0])["nastavnik"] != str(nastavnik or "").strip():
+        raise ValueError("Možete vratiti samo svoj blok.")
+    _azuriraj_polja(ws, _red_bloka(ws, blok_id),
+                    {"predmet": "", "nastavnik": "", "azurirano": sada_zagreb().strftime("%Y-%m-%d %H:%M")},
+                    ws.row_values(1))
 
 
 def upisi_event_id_bloka(sheet, blok_id: str, event_id: str) -> None:
