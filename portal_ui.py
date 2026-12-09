@@ -222,6 +222,36 @@ def treba_odabrati_termin(komponente: list, df_grupe: pd.DataFrame, df_rez: pd.D
     return rez
 
 
+def samo_lista_cekanja(komponente: list, df_grupe: pd.DataFrame, df_rez: pd.DataFrame, ucenik_id: str) -> list:
+    """9.12.2026. (US5427): programi za koje dijete ima SAMO rezervaciju "Čekanje" (nema mjesto u grupi).
+    Takvo dijete se ne smatra "bez termina", ali mora odmah vidjeti da može prijeći u grupu sa slobodnim
+    mjestom — inače mu kartica 📅 Odabir termina stoji zadnja i nitko je ne otvori."""
+    if df_grupe.empty or df_rez.empty:
+        return []
+    moje = df_rez[(df_rez["ucenik_id"] == ucenik_id) & (df_rez["status"].isin(AKTIVNE_REZERVACIJE))]
+    out = []
+    for komp in komponente:
+        grupe = df_grupe[df_grupe["program"] == komp]["grupa_id"]
+        statusi = set(moje[moje["grupa_id"].isin(grupe)]["status"])
+        if statusi == {"Čekanje"}:
+            out.append(komp)
+    return out
+
+
+def raspored_liste_cekanja(df_rez: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str) -> pd.DataFrame:
+    """Redci za tablicu „Grupna nastava” u 🗓️ Raspored: termini na kojima je dijete na listi čekanja
+    (isti stupci kao portal_raspored_grupa)."""
+    if df_rez.empty or df_grupe.empty:
+        return pd.DataFrame()
+    rez = df_rez[(df_rez["ucenik_id"] == ucenik_id) & (df_rez["status"] == "Čekanje")]
+    if rez.empty:
+        return pd.DataFrame()
+    sp = rez.merge(df_grupe.drop_duplicates("grupa_id"), on="grupa_id", how="inner", suffixes=("", "_g"))
+    return pd.DataFrame({"Program": sp["program"].map(lambda k: KOMPONENTE.get(k, k)), "Dan": sp["dan"],
+                         "Vrijeme": sp["vrijeme"], "Učionica": sp["ucionica"].map(ucionica_javno),
+                         "Status": "🕐 Lista čekanja"}).reset_index(drop=True)
+
+
 STATUS_REZERVACIJE_PORTAL = {"Rezervirano": "🟠 Čeka potvrdu uplate", "Čekanje": "🕐 Lista čekanja",
                              "Potvrđeno": "✅ Potvrđeno"}
 
@@ -461,6 +491,7 @@ def prikazi_portal():
     df_prijave = _ucitaj("Prijave")
     komponente = komponente_za_odabir(df_prijave, ucenik_id)
     bez_termina = treba_odabrati_termin(komponente, df_grupe, df_rez, ucenik_id)
+    na_cekanju = samo_lista_cekanja(komponente, df_grupe, df_rez, ucenik_id)   # 9.12.2026. (US5427)
     raspored = portal_raspored_grupa(df_rez, df_grupe, ucenik_id)
     raspored_matura = portal_raspored_matura(_ucitaj(naziv_taba_rasporeda_mature()), ucenik_id)   # 26.9.2026.
     tablica_dol, postotci = portal_dolasci(_ucitaj("Dolasci"), _ucitaj("Termini"), df_grupe, ucenik_id)
@@ -535,11 +566,15 @@ def prikazi_portal():
         m3.metric("💶 Za uplatu", f"{centi_u_tekst(dug)} €" if dug else "0,00 €")
     if bez_termina:
         st.warning("📅 **Odaberite termin nastave** — kartica *📅 Odabir termina* ispod.")
+    if na_cekanju:
+        st.warning("🕐 **Na listi ste čekanja** (" + ", ".join(KOMPONENTE.get(k, k) for k in na_cekanju) + ") — "
+                   "u kartici *📅 Odabir termina* vidite slobodna mjesta i možete odmah prijeći u drugu grupu.")
 
     naziv_obav = f"📣 Obavijesti ({len(obavijesti)})" if obavijesti else "📣 Obavijesti"
     naziv_testovi = f"📝 Testovi ({za_rjesavanje})" if za_rjesavanje else "📝 Testovi"
     nazivi = [naziv_obav]
-    if komponente and bez_termina:
+    hitno_odabir = bool(bez_termina or na_cekanju)
+    if komponente and hitno_odabir:
         nazivi.append("📅 Odabir termina")
     if online_dostupni or moji_online_rezultati or v2_ima_testova:
         nazivi.append(naziv_testovi)
@@ -547,11 +582,11 @@ def prikazi_portal():
     if osvrti:
         nazivi.append("📈 Napredak")
     nazivi.append("🙋 Moji podaci")
-    if komponente and not bez_termina:
+    if komponente and not hitno_odabir:
         nazivi.append("📅 Odabir termina")
     # 3.11.2026. (Claude, redizajn): traka kartica od gumba — iscrtava se SAMO odabrana kartica
     # (st.tabs je na svaki klik računao i čitao sve kartice → sporije i više čitanja Sheeta).
-    aktivna = tema.nav(nazivi, "mc", zadano="📅 Odabir termina" if bez_termina else None)
+    aktivna = tema.nav(nazivi, "mc", zadano="📅 Odabir termina" if hitno_odabir else None)
     kartice = {n_: None for n_ in nazivi}
 
     def _je(n_):
@@ -613,12 +648,14 @@ def prikazi_portal():
                        "(početak nastave razlikuje se po predmetu). Ako piše „Javit ćemo“, datum još nije određen.")
         if bez_termina_m:
             st.info(tekst_bez_termina(bez_termina_m))
-        if not raspored.empty or raspored_matura.empty:
+        cekanje_tbl = raspored_liste_cekanja(df_rez, df_grupe, ucenik_id)      # 9.12.2026.
+        prikaz_grupa = pd.concat([raspored, cekanje_tbl], ignore_index=True) if not cekanje_tbl.empty else raspored
+        if not prikaz_grupa.empty or raspored_matura.empty:
             st.markdown("#### Grupna nastava")
-            if raspored.empty:
+            if prikaz_grupa.empty:
                 st.info("Nema rezerviranih termina grupne nastave.")
             else:
-                st.dataframe(raspored, hide_index=True, width="stretch")
+                st.dataframe(prikaz_grupa, hide_index=True, width="stretch")
                 if "📅 Odabir termina" in kartice:
                     # 9.12.2026.: prijelaz u drugu grupu / otkazivanje je u kartici 📅 Odabir termina
                     st.button("🔀 Promijeni ili otkaži termin grupe", key="raspored_promijeni",
