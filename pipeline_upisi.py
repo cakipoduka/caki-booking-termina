@@ -636,6 +636,66 @@ def vrati_na_odabir_termina(sheet, rezervacija_id: str, ucenik_id: str, samo_nep
     return r.to_dict()
 
 
+def prebaci_rezervaciju(sheet, rezervacija_id: str, ucenik_id: str, nova_grupa_id: str,
+                        samo_neplaceno: bool = True) -> str:
+    """🔀 Prebaci u drugu grupu (9.12.2026., Caki): učenik s rezervacijom (ili na listi čekanja) prelazi u
+    drugu grupu ISTOG programa koja ima slobodno mjesto. Redoslijed je namjerno siguran:
+      1. svježe pročitaj Rezervacije i Grupe, provjeri staru rezervaciju (kao vrati_na_odabir_termina),
+      2. provjeri da nova grupa postoji, aktivna je, istog je programa i SADA ima slobodno mjesto,
+      3. upiši NOVU rezervaciju ("Rezervirano" — čeka potvrdu uplate kao i svaka nova),
+      4. tek onda staru stavi na "Otkazano".
+    Ako se nova grupa u međuvremenu popuni, ništa se ne mijenja (staro mjesto ostaje).
+    ValueError s razlogom ako se ne smije. Vrati rezervacija_id nove rezervacije."""
+    df = load_rezervacije(sheet)
+    red = df[df["rezervacija_id"].astype(str) == str(rezervacija_id)] if "rezervacija_id" in df.columns else df
+    if df.empty or red.empty:
+        raise ValueError("Rezervacija nije pronađena — osvježite stranicu.")
+    r = red.iloc[0]
+    if str(r.get("ucenik_id", "")).strip() != str(ucenik_id or "").strip():
+        raise ValueError("Ta rezervacija ne pripada ovom učeniku.")
+    status = str(r.get("status", "")).strip()
+    if status not in STATUSI_REZERVACIJE_AKTIVNI:
+        raise ValueError("Ta rezervacija je već otkazana — termin možete odabrati ponovno.")
+    if samo_neplaceno and status not in STATUSI_REZERVACIJE_NEPLACENI:
+        raise ValueError("Termin je već plaćen — za promjenu nam se javite, rado ćemo pomoći.")
+    grupe = load_grupe(sheet)
+    grupe = grupe.drop_duplicates("grupa_id") if not grupe.empty else grupe
+    stara = grupe[grupe["grupa_id"].astype(str) == str(r["grupa_id"])]
+    nova = grupe[grupe["grupa_id"].astype(str) == str(nova_grupa_id)]
+    if nova.empty:
+        raise ValueError("Odabrana grupa ne postoji — osvježite stranicu.")
+    nova = nova.iloc[0]
+    if str(nova_grupa_id) == str(r["grupa_id"]):
+        raise ValueError("Već ste u toj grupi.")
+    if not stara.empty and str(nova["program"]) != str(stara.iloc[0]["program"]):
+        raise ValueError("Možete prijeći samo u grupu istog programa.")
+    if str(nova.get("aktivna", "")).strip().lower() != "da":
+        raise ValueError("Ta grupa trenutno nije otvorena za upis.")
+    if izracunaj_dostupnost(nova.to_dict(), df)["slobodna"] <= 0:
+        raise ValueError(f"Grupa {nova['dan']} {nova['vrijeme']} se u međuvremenu popunila — odaberite drugu.")
+    nova_id = kreiraj_rezervaciju(sheet, nova_grupa_id, ucenik_id, r.get("ime_djeteta", ""),
+                                  r.get("kontakt_roditelja", ""), status="Rezervirano")
+    azuriraj_rezervaciju(sheet, int(r["_row"]), STATUS_REZERVACIJE_VRACENO)
+    return nova_id
+
+
+def slobodna_mjesta_programa(df_grupe: pd.DataFrame, df_rezervacije: pd.DataFrame, program: str) -> list:
+    """Aktivne grupe programa s brojem slobodnih mjesta (za portal): [{grupa_id, dan, vrijeme, ucionica,
+    slobodna, status_boja}], poredano po danu i vremenu."""
+    if df_grupe is None or getattr(df_grupe, "empty", True):
+        return []
+    g = df_grupe[(df_grupe["program"].astype(str) == str(program))
+                 & (df_grupe["aktivna"].astype(str).str.strip().str.lower() == "da")].drop_duplicates("grupa_id")
+    redoslijed = {d: i for i, d in enumerate(DANI_U_TJEDNU)}
+    out = []
+    for _, grupa in g.iterrows():
+        d = izracunaj_dostupnost(grupa.to_dict(), df_rezervacije if df_rezervacije is not None else pd.DataFrame())
+        out.append({"grupa_id": str(grupa["grupa_id"]), "dan": str(grupa["dan"]), "vrijeme": str(grupa["vrijeme"]),
+                    "ucionica": str(grupa["ucionica"]), "slobodna": max(int(d["slobodna"]), 0),
+                    "status_boja": d["status_boja"]})
+    return sorted(out, key=lambda x: (redoslijed.get(x["dan"], 9), x["vrijeme"]))
+
+
 def dohvati_ucenika_po_id(df_ucenici: pd.DataFrame, ucenik_id: str):
     red = df_ucenici[df_ucenici["ucenik_id"] == ucenik_id]
     return red.iloc[0] if not red.empty else None

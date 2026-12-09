@@ -27,6 +27,8 @@ from pipeline_upisi import (
     ucionica_javno,
     kreiraj_rezervaciju,
     vrati_na_odabir_termina,      # 8.12.2026.: 🔄 Promijeni termin (dok nije plaćeno)
+    prebaci_rezervaciju,          # 9.12.2026.: 🔀 prijelaz u drugu grupu sa slobodnim mjestom
+    slobodna_mjesta_programa,
     load_racuni,
     load_rezervacije,
     load_ucenici,
@@ -220,6 +222,56 @@ def treba_odabrati_termin(komponente: list, df_grupe: pd.DataFrame, df_rez: pd.D
     return rez
 
 
+STATUS_REZERVACIJE_PORTAL = {"Rezervirano": "🟠 Čeka potvrdu uplate", "Čekanje": "🕐 Lista čekanja",
+                             "Potvrđeno": "✅ Potvrđeno"}
+
+
+def _moj_termin(sheet, ucenik_id, komponenta, r, grupe_komp, df_grupe, df_rez):
+    """📅 Moj termin (9.12.2026., Caki): tablica s grupom u kojoj je dijete rezerviralo mjesto, slobodna mjesta
+    po grupama tog programa, 🔀 prijelaz u grupu sa slobodnim mjestom i ❌ otkazivanje (dok nije plaćeno)."""
+    g = grupe_komp[grupe_komp["grupa_id"] == r["grupa_id"]].iloc[0]
+    st.dataframe(pd.DataFrame([{"Program": KOMPONENTE.get(komponenta, komponenta), "Dan": g["dan"],
+                                "Vrijeme": g["vrijeme"], "Učionica": ucionica_javno(g["ucionica"]),
+                                "Status": STATUS_REZERVACIJE_PORTAL.get(r["status"], r["status"])}]),
+                 hide_index=True, width="stretch")
+    if r["status"] == "Čekanje":
+        st.info("🕐 Na listi ste čekanja za ovaj termin — javit ćemo vam se ako se mjesto oslobodi. "
+                "Dok čekate, možete odmah prijeći u grupu koja ima slobodnih mjesta (ispod).")
+
+    grupe = slobodna_mjesta_programa(df_grupe, df_rez, komponenta)
+    druge = [x for x in grupe if x["grupa_id"] != str(r["grupa_id"])]
+    if druge:
+        st.markdown("**Slobodna mjesta po grupama**")
+        st.dataframe(pd.DataFrame([{"Dan": x["dan"], "Vrijeme": x["vrijeme"], "Učionica": ucionica_javno(x["ucionica"]),
+                                    "Slobodno": f"🟢 {x['slobodna']}" if x["slobodna"] > 0 else "🔴 popunjeno"}
+                                   for x in druge]), hide_index=True, width="stretch")
+
+    if r["status"] == "Potvrđeno":
+        st.caption("Termin je plaćen. Ako ga trebate promijeniti, javite nam se — rado ćemo pomoći.")
+        return
+
+    slobodne = [x for x in druge if x["slobodna"] > 0]
+    if slobodne:
+        with st.container(border=True):
+            st.markdown("**🔀 Prebaci me u drugu grupu**")
+            c1, c2 = st.columns([3, 1])
+            izbor = c1.selectbox("Grupa sa slobodnim mjestom", slobodne, key=f"prebaci_{komponenta}_izbor",
+                                 format_func=lambda x: f"{x['dan']} {x['vrijeme']} — {ucionica_javno(x['ucionica'])} "
+                                                       f"({x['slobodna']} slobodno)")
+            c2.write("")
+            if c2.button("Prebaci", key=f"prebaci_{komponenta}_gumb", type="primary"):
+                try:
+                    prebaci_rezervaciju(sheet, r["rezervacija_id"], ucenik_id, izbor["grupa_id"], samo_neplaceno=True)
+                    _poruka("success", f"Prebačeni ste u grupu {izbor['dan']} {izbor['vrijeme']} — mjesto je "
+                                       "rezervirano i čeka potvrdu uplate.")
+                except ValueError as e:
+                    _poruka("warning", str(e))
+                st.cache_data.clear()
+                st.rerun()
+            st.caption("Prijelaz je odmah: novo mjesto se rezervira, a staro oslobađa.")
+    _promjena_termina(sheet, ucenik_id, komponenta, r)
+
+
 def _promjena_termina(sheet, ucenik_id, komponenta, r):
     """🔄 Promijeni termin (8.12.2026.): roditelj koji se predomislio sam vraća rezervaciju i bira ponovno —
     koliko god puta, ali samo dok termin NIJE plaćen. U dva koraka (gumb → potvrda), jer se mjesto
@@ -229,16 +281,17 @@ def _promjena_termina(sheet, ucenik_id, komponenta, r):
         return
     kljuc = f"promjena_{komponenta}"
     if not st.session_state.get(kljuc):
-        if st.button("🔄 Promijeni termin", key=f"{kljuc}_gumb",
-                     help="Odustajete od ovog termina i birate drugi. Možete dok termin nije plaćen."):
+        if st.button("❌ Otkaži rezervaciju", key=f"{kljuc}_gumb",
+                     help="Odustajete od ovog termina i birate drugi (i one koji su sada popunjeni — lista "
+                          "čekanja). Možete dok termin nije plaćen."):
             st.session_state[kljuc] = True
             st.rerun()
         return
     with st.container(border=True):
-        st.markdown("**Želite li promijeniti termin?** Mjesto u sadašnjem terminu odmah se oslobađa — ako ga u "
-                    "međuvremenu netko zauzme, nećete se moći vratiti na njega. Odmah zatim birate novi termin.")
+        st.markdown("**Želite li otkazati ovu rezervaciju?** Mjesto u sadašnjem terminu odmah se oslobađa — ako ga "
+                    "u međuvremenu netko zauzme, nećete se moći vratiti na njega. Odmah zatim birate novi termin.")
         c1, c2 = st.columns(2)
-        if c1.button("Da, biram drugi termin", key=f"{kljuc}_da", type="primary"):
+        if c1.button("Da, otkaži i biram drugi termin", key=f"{kljuc}_da", type="primary"):
             try:
                 vrati_na_odabir_termina(sheet, r["rezervacija_id"], ucenik_id, samo_neplaceno=True)
                 _poruka("info", "Sadašnji termin je oslobođen — odaberite novi termin ispod.")
@@ -264,16 +317,7 @@ def _prikazi_odabir_termina(sheet, ucenik, ucenik_id, komponente, df_grupe, df_r
                       & (df_rez["grupa_id"].isin(grupe_komp.get("grupa_id", [])))] if not df_rez.empty else df_rez
 
         if not moje.empty:
-            r = moje.iloc[0]
-            g = grupe_komp[grupe_komp["grupa_id"] == r["grupa_id"]].iloc[0]
-            if r["status"] == "Čekanje":
-                st.info(f"🕐 Na listi čekanja: **{g['dan']} {g['vrijeme']}** ({ucionica_javno(g['ucionica'])}) — "
-                        "javit ćemo vam se ako se mjesto oslobodi.")
-            elif r["status"] == "Rezervirano":
-                st.warning(f"🟠 Rezervirano: **{g['dan']} {g['vrijeme']}** ({ucionica_javno(g['ucionica'])}) — čeka potvrdu uplate.")
-            else:
-                st.success(f"✅ Potvrđeno: **{g['dan']} {g['vrijeme']}** ({ucionica_javno(g['ucionica'])})")
-            _promjena_termina(sheet, ucenik_id, komponenta, r)
+            _moj_termin(sheet, ucenik_id, komponenta, moje.iloc[0], grupe_komp, df_grupe, df_rez)
             continue
 
         aktivne = grupe_komp[grupe_komp["aktivna"].astype(str).str.lower() == "da"] if not grupe_komp.empty else grupe_komp
@@ -575,6 +619,10 @@ def prikazi_portal():
                 st.info("Nema rezerviranih termina grupne nastave.")
             else:
                 st.dataframe(raspored, hide_index=True, width="stretch")
+                if "📅 Odabir termina" in kartice:
+                    # 9.12.2026.: prijelaz u drugu grupu / otkazivanje je u kartici 📅 Odabir termina
+                    st.button("🔀 Promijeni ili otkaži termin grupe", key="raspored_promijeni",
+                              on_click=tema.idi_na, args=("mc", "📅 Odabir termina"))
         st.markdown("#### Instrukcije")
         df_instr_p = _ucitaj("Instrukcije_termini")
         instr = portal_instrukcije(df_instr_p, df_racuni, ucenik_id)
