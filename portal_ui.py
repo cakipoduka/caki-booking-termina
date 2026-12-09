@@ -26,6 +26,7 @@ from pipeline_upisi import (
     izracunaj_dostupnost,
     ucionica_javno,
     kreiraj_rezervaciju,
+    vrati_na_odabir_termina,      # 8.12.2026.: 🔄 Promijeni termin (dok nije plaćeno)
     load_racuni,
     load_rezervacije,
     load_ucenici,
@@ -219,6 +220,38 @@ def treba_odabrati_termin(komponente: list, df_grupe: pd.DataFrame, df_rez: pd.D
     return rez
 
 
+def _promjena_termina(sheet, ucenik_id, komponenta, r):
+    """🔄 Promijeni termin (8.12.2026.): roditelj koji se predomislio sam vraća rezervaciju i bira ponovno —
+    koliko god puta, ali samo dok termin NIJE plaćen. U dva koraka (gumb → potvrda), jer se mjesto
+    u starom terminu odmah oslobađa i netko drugi ga može zauzeti."""
+    if r["status"] == "Potvrđeno":
+        st.caption("Termin je plaćen. Ako ga trebate promijeniti, javite nam se — rado ćemo pomoći.")
+        return
+    kljuc = f"promjena_{komponenta}"
+    if not st.session_state.get(kljuc):
+        if st.button("🔄 Promijeni termin", key=f"{kljuc}_gumb",
+                     help="Odustajete od ovog termina i birate drugi. Možete dok termin nije plaćen."):
+            st.session_state[kljuc] = True
+            st.rerun()
+        return
+    with st.container(border=True):
+        st.markdown("**Želite li promijeniti termin?** Mjesto u sadašnjem terminu odmah se oslobađa — ako ga u "
+                    "međuvremenu netko zauzme, nećete se moći vratiti na njega. Odmah zatim birate novi termin.")
+        c1, c2 = st.columns(2)
+        if c1.button("Da, biram drugi termin", key=f"{kljuc}_da", type="primary"):
+            try:
+                vrati_na_odabir_termina(sheet, r["rezervacija_id"], ucenik_id, samo_neplaceno=True)
+                _poruka("info", "Sadašnji termin je oslobođen — odaberite novi termin ispod.")
+            except ValueError as e:
+                _poruka("warning", str(e))
+            st.session_state.pop(kljuc, None)
+            st.cache_data.clear()
+            st.rerun()
+        if c2.button("Ne, ostavljam ovaj termin", key=f"{kljuc}_ne"):
+            st.session_state.pop(kljuc, None)
+            st.rerun()
+
+
 def _prikazi_odabir_termina(sheet, ucenik, ucenik_id, komponente, df_grupe, df_rez):
     if not komponente:
         st.info("Nema programa za koje se bira termin (ili je odabir već obavljen).")
@@ -240,6 +273,7 @@ def _prikazi_odabir_termina(sheet, ucenik, ucenik_id, komponente, df_grupe, df_r
                 st.warning(f"🟠 Rezervirano: **{g['dan']} {g['vrijeme']}** ({ucionica_javno(g['ucionica'])}) — čeka potvrdu uplate.")
             else:
                 st.success(f"✅ Potvrđeno: **{g['dan']} {g['vrijeme']}** ({ucionica_javno(g['ucionica'])})")
+            _promjena_termina(sheet, ucenik_id, komponenta, r)
             continue
 
         aktivne = grupe_komp[grupe_komp["aktivna"].astype(str).str.lower() == "da"] if not grupe_komp.empty else grupe_komp

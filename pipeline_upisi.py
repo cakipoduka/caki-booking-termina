@@ -574,6 +574,68 @@ def azuriraj_rezervaciju(sheet, row_number: int, novi_status: str, resetiraj_vri
         ws.update_cell(row_number, col_vrijeme, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
+# ------------------------------------------------------------------
+# ↩️ VRATI NA ODABIR TERMINA (8.12.2026., Cakijev zahtjev: roditelj se predomisli nakon rezervacije)
+# "Meko": rezervacija se NE briše, samo dobije status "Otkazano" (povijest ostaje u tabu Rezervacije,
+# mjesto u grupi se oslobađa). Portal Moj CAKI tada sam ponovno nudi 📅 Odabir termina, jer prijava
+# ostaje "Potvrdio", a učenik više nema AKTIVNU rezervaciju za taj program.
+# Pravila (Caki, 8.12.2026.): roditelj sam u Moj CAKI — koliko god puta, ali samo dok NIJE plaćeno
+# (Rezervirano / Čekanje); plaćeno (Potvrđeno) mijenja samo admin (kartica učenika).
+# Novi status se NE uvodi: sav postojeći kod (dostupnost, popis rezervacija u grupi, brisanje grupe)
+# već tretira "Otkazano" kao neaktivno. Novi stupac se ne dodaje (zaglavlje Rezervacija je zaštićeno).
+# ------------------------------------------------------------------
+
+STATUSI_REZERVACIJE_AKTIVNI = ("Rezervirano", "Potvrđeno", "Čekanje")
+STATUSI_REZERVACIJE_NEPLACENI = ("Rezervirano", "Čekanje")
+STATUS_REZERVACIJE_VRACENO = "Otkazano"
+
+
+def rezervacije_za_promjenu(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str) -> list:
+    """Aktivne rezervacije učenika s podacima grupe: [{rezervacija_id, grupa_id, program, naziv_programa, dan,
+    vrijeme, ucionica, status, placeno, vrijeme_rezervacije}]."""
+    if df_rezervacije is None or getattr(df_rezervacije, "empty", True) or "status" not in df_rezervacije.columns:
+        return []
+    uid = str(ucenik_id or "").strip()
+    rez = df_rezervacije[(df_rezervacije["ucenik_id"].astype(str).str.strip() == uid)
+                         & (df_rezervacije["status"].astype(str).str.strip().isin(STATUSI_REZERVACIJE_AKTIVNI))]
+    grupe = {}
+    if df_grupe is not None and not getattr(df_grupe, "empty", True):
+        grupe = {str(g["grupa_id"]): g for _, g in df_grupe.drop_duplicates("grupa_id").iterrows()}
+    out = []
+    for _, r in rez.iterrows():
+        g = grupe.get(str(r.get("grupa_id", "")), {})
+        program = str(g.get("program", "") or "")
+        status = str(r.get("status", "")).strip()
+        out.append({"rezervacija_id": str(r.get("rezervacija_id", "")), "grupa_id": str(r.get("grupa_id", "")),
+                    "program": program, "naziv_programa": KOMPONENTE.get(program, program) or "(grupa ne postoji)",
+                    "dan": str(g.get("dan", "") or ""), "vrijeme": str(g.get("vrijeme", "") or ""),
+                    "ucionica": str(g.get("ucionica", "") or ""), "status": status,
+                    "placeno": status == "Potvrđeno", "vrijeme_rezervacije": str(r.get("vrijeme_rezervacije", ""))})
+    return out
+
+
+def vrati_na_odabir_termina(sheet, rezervacija_id: str, ucenik_id: str, samo_neplaceno: bool = True) -> dict:
+    """Rezervacija → "Otkazano", pa učenik ponovno bira termin. Čita SVJEŽE stanje taba (dvostruki klik,
+    admin je u međuvremenu potvrdio uplatu …). `samo_neplaceno=True` (portal roditelja) odbija plaćenu
+    rezervaciju. ValueError s razlogom ako se ne smije. Vrati stari redak (dict)."""
+    df = load_rezervacije(sheet)
+    if df.empty or "rezervacija_id" not in df.columns:
+        raise ValueError("Rezervacija nije pronađena — osvježite stranicu.")
+    red = df[df["rezervacija_id"].astype(str) == str(rezervacija_id)]
+    if red.empty:
+        raise ValueError("Rezervacija nije pronađena — osvježite stranicu.")
+    r = red.iloc[0]
+    if str(r.get("ucenik_id", "")).strip() != str(ucenik_id or "").strip():
+        raise ValueError("Ta rezervacija ne pripada ovom učeniku.")
+    status = str(r.get("status", "")).strip()
+    if status not in STATUSI_REZERVACIJE_AKTIVNI:
+        raise ValueError("Ta rezervacija je već otkazana — termin možete odabrati ponovno.")
+    if samo_neplaceno and status not in STATUSI_REZERVACIJE_NEPLACENI:
+        raise ValueError("Termin je već plaćen — za promjenu nam se javite, rado ćemo pomoći.")
+    azuriraj_rezervaciju(sheet, int(r["_row"]), STATUS_REZERVACIJE_VRACENO)
+    return r.to_dict()
+
+
 def dohvati_ucenika_po_id(df_ucenici: pd.DataFrame, ucenik_id: str):
     red = df_ucenici[df_ucenici["ucenik_id"] == ucenik_id]
     return red.iloc[0] if not red.empty else None
