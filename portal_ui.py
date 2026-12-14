@@ -18,7 +18,6 @@ import streamlit as st
 from pipeline_upisi import (
     KOMPONENTE,
     KOMPONENTE_ZA_BOOKING,
-    REZERVACIJA_ROK_DANA,
     _load_opcionalno,
     centi_u_tekst,
     dohvati_ucenika_po_id,
@@ -252,7 +251,7 @@ def raspored_liste_cekanja(df_rez: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_
                          "Status": "🕐 Lista čekanja"}).reset_index(drop=True)
 
 
-STATUS_REZERVACIJE_PORTAL = {"Rezervirano": "🟠 Čeka potvrdu uplate", "Čekanje": "🕐 Lista čekanja",
+STATUS_REZERVACIJE_PORTAL = {"Rezervirano": "🟠 Čeka potvrdu mjesta", "Čekanje": "🕐 Lista čekanja",
                              "Potvrđeno": "✅ Potvrđeno"}
 
 
@@ -277,7 +276,8 @@ def _moj_termin(sheet, ucenik_id, komponenta, r, grupe_komp, df_grupe, df_rez):
                                    for x in druge]), hide_index=True, width="stretch")
 
     if r["status"] == "Potvrđeno":
-        st.caption("Termin je plaćen. Ako ga trebate promijeniti, javite nam se — rado ćemo pomoći.")
+        st.caption("Vaše mjesto je potvrđeno — ponudu za plaćanje šaljemo naknadno (uskoro), "
+                   "nema razloga za brigu. Ako trebate promijeniti termin, javite nam se — rado ćemo pomoći.")
         return
 
     slobodne = [x for x in druge if x["slobodna"] > 0]
@@ -293,7 +293,7 @@ def _moj_termin(sheet, ucenik_id, komponenta, r, grupe_komp, df_grupe, df_rez):
                 try:
                     prebaci_rezervaciju(sheet, r["rezervacija_id"], ucenik_id, izbor["grupa_id"], samo_neplaceno=True)
                     _poruka("success", f"Prebačeni ste u grupu {izbor['dan']} {izbor['vrijeme']} — mjesto je "
-                                       "rezervirano i čeka potvrdu uplate.")
+                                       "rezervirano; uskoro ćemo ga potvrditi, a ponudu za plaćanje šaljemo naknadno.")
                 except ValueError as e:
                     _poruka("warning", str(e))
                 st.cache_data.clear()
@@ -307,13 +307,14 @@ def _promjena_termina(sheet, ucenik_id, komponenta, r):
     koliko god puta, ali samo dok termin NIJE plaćen. U dva koraka (gumb → potvrda), jer se mjesto
     u starom terminu odmah oslobađa i netko drugi ga može zauzeti."""
     if r["status"] == "Potvrđeno":
-        st.caption("Termin je plaćen. Ako ga trebate promijeniti, javite nam se — rado ćemo pomoći.")
+        st.caption("Vaše mjesto je potvrđeno — ponudu za plaćanje šaljemo naknadno (uskoro), "
+                   "nema razloga za brigu. Ako trebate promijeniti termin, javite nam se — rado ćemo pomoći.")
         return
     kljuc = f"promjena_{komponenta}"
     if not st.session_state.get(kljuc):
         if st.button("❌ Otkaži rezervaciju", key=f"{kljuc}_gumb",
                      help="Odustajete od ovog termina i birate drugi (i one koji su sada popunjeni — lista "
-                          "čekanja). Možete dok termin nije plaćen."):
+                          "čekanja). Možete dok mjesto nije potvrđeno."):
             st.session_state[kljuc] = True
             st.rerun()
         return
@@ -366,8 +367,7 @@ def _prikazi_odabir_termina(sheet, ucenik, ucenik_id, komponente, df_grupe, df_r
                     status_nove = "Rezervirano"
                     natpis = "Rezerviraj"
                 elif dostupnost["status_boja"] == "narancasto":
-                    c1.markdown(f":orange[🟠 Popunjeno — {dostupnost['na_cekanju_uplate']} mjesta čeka potvrdu "
-                                f"uplate (rok {REZERVACIJA_ROK_DANA} dana)]")
+                    c1.markdown(f":orange[🟠 Popunjeno — {dostupnost['na_cekanju_uplate']} mjesta čeka potvrdu]")
                     status_nove = "Čekanje"
                     natpis = "Lista čekanja"
                 else:
@@ -388,7 +388,7 @@ def _prikazi_odabir_termina(sheet, ucenik, ucenik_id, komponente, df_grupe, df_r
                                             ucenik.get("mobitel_roditelja", ""), status=status_nove)
                         _poruka("success",
                                 f"Rezervacija je evidentirana: {grupa['dan']} {grupa['vrijeme']} ({ucionica_javno(grupa['ucionica'])})"
-                                " — čekamo potvrdu uplate." if status_nove == "Rezervirano"
+                                " — mjesto ćemo uskoro potvrditi, a ponudu za plaćanje šaljemo naknadno." if status_nove == "Rezervirano"
                                 else "Dodani ste na listu čekanja — javit ćemo vam se ako se mjesto oslobodi.")
                     st.cache_data.clear()
                     st.rerun()

@@ -50,7 +50,10 @@ SEZONA = "2026/27"
 # Koje komponente uopće imaju tjedne termine za booking (SIM-* i HR isključeni — drugi obrasci rasporeda)
 KOMPONENTE_ZA_BOOKING = ["MAT-KRATKI", "MAT-DUGI", "PRELOG-KRATKI", "PRELOG-DUGI", "ENG"]
 
-REZERVACIJA_ROK_DANA = 5
+# 14.12.2026.: rok za uplatu rezervacije ("Rezervirano" → "Potvrđeno") je UKINUT (Cakijeva odluka:
+# ponude za plaćanje idu naknadno zbog praga PDV-a od 60.000 €). Rezervacija zato drži mjesto
+# neograničeno — sve dok je admin ne potvrdi ili dok se ne otkaže. Prijašnje pravilo (istjek
+# nakon 5 dana) oslobađalo je mjesta i stvaralo pretrpanost termina.
 
 # Koliko sati nakon telefonske potvrde ("Potvrdio") ponuda smije krenuti (§23.6: jedinstveno 36h
 # za sve programe, odluka 22.9.2026.). Mijenja se samo ovdje.
@@ -506,7 +509,8 @@ def azuriraj_grupu(sheet, row_number: int, polja: dict):
 
 
 def izracunaj_dostupnost(grupa_red: dict, df_rezervacije: pd.DataFrame) -> dict:
-    """Vraća {'slobodna': int, 'potvrdjeno': int, 'na_cekanju_uplate': int, 'status_boja': 'zeleno'/'narancasto'/'crveno'}"""
+    """Vraća {'slobodna': int, 'potvrdjeno': int, 'na_cekanju_uplate': int, 'status_boja': 'zeleno'/'narancasto'/'crveno'}.
+    14.12.2026.: "Rezervirano" drži mjesto BEZ roka (uplata ide naknadno) — istjek od 5 dana je ukinut."""
     grupa_id = grupa_red["grupa_id"]
     kapacitet = int(grupa_red.get("kapacitet") or 0)
     admin_rez = int(grupa_red.get("admin_rezervirano") or 0)
@@ -517,17 +521,7 @@ def izracunaj_dostupnost(grupa_red: dict, df_rezervacije: pd.DataFrame) -> dict:
     na_cekanju = 0
     if not rez_grupe.empty:
         potvrdjeno = len(rez_grupe[rez_grupe["status"] == "Potvrđeno"])
-        sada = datetime.now()
-
-        def nije_isteklo(red):
-            try:
-                vrijeme = datetime.strptime(red["vrijeme_rezervacije"], "%Y-%m-%d %H:%M:%S")
-                return (sada - vrijeme).days < REZERVACIJA_ROK_DANA
-            except (ValueError, TypeError):
-                return True
-
-        cekaju = rez_grupe[rez_grupe["status"] == "Rezervirano"]
-        na_cekanju = sum(1 for _, r in cekaju.iterrows() if nije_isteklo(r))
+        na_cekanju = len(rez_grupe[rez_grupe["status"] == "Rezervirano"])
 
     zauzeto = potvrdjeno + na_cekanju + admin_rez
     slobodna = kapacitet - zauzeto
@@ -579,8 +573,10 @@ def azuriraj_rezervaciju(sheet, row_number: int, novi_status: str, resetiraj_vri
 # "Meko": rezervacija se NE briše, samo dobije status "Otkazano" (povijest ostaje u tabu Rezervacije,
 # mjesto u grupi se oslobađa). Portal Moj CAKI tada sam ponovno nudi 📅 Odabir termina, jer prijava
 # ostaje "Potvrdio", a učenik više nema AKTIVNU rezervaciju za taj program.
-# Pravila (Caki, 8.12.2026.): roditelj sam u Moj CAKI — koliko god puta, ali samo dok NIJE plaćeno
-# (Rezervirano / Čekanje); plaćeno (Potvrđeno) mijenja samo admin (kartica učenika).
+# Pravila (Caki, 8.12.2026.): roditelj sam u Moj CAKI — koliko god puta, ali samo dok mjesto NIJE
+# potvrđeno (Rezervirano / Čekanje); potvrđeno (Potvrđeno) mijenja samo admin (kartica učenika).
+# 14.12.2026.: "Potvrđeno" više ne znači "plaćeno" — znači da je admin potvrdio mjesto, a ponuda
+# za plaćanje ide naknadno (prag PDV-a 60.000 €).
 # Novi status se NE uvodi: sav postojeći kod (dostupnost, popis rezervacija u grupi, brisanje grupe)
 # već tretira "Otkazano" kao neaktivno. Novi stupac se ne dodaje (zaglavlje Rezervacija je zaštićeno).
 # ------------------------------------------------------------------
@@ -610,13 +606,15 @@ def rezervacije_za_promjenu(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame
                     "program": program, "naziv_programa": KOMPONENTE.get(program, program) or "(grupa ne postoji)",
                     "dan": str(g.get("dan", "") or ""), "vrijeme": str(g.get("vrijeme", "") or ""),
                     "ucionica": str(g.get("ucionica", "") or ""), "status": status,
+                    # 14.12.2026.: "Potvrđeno" = mjesto potvrđeno od admina (uplata ide naknadno);
+                    # ključ "placeno" ostaje zbog postojećeg koda, ali više ne znači "uplaćeno".
                     "placeno": status == "Potvrđeno", "vrijeme_rezervacije": str(r.get("vrijeme_rezervacije", ""))})
     return out
 
 
 def vrati_na_odabir_termina(sheet, rezervacija_id: str, ucenik_id: str, samo_neplaceno: bool = True) -> dict:
     """Rezervacija → "Otkazano", pa učenik ponovno bira termin. Čita SVJEŽE stanje taba (dvostruki klik,
-    admin je u međuvremenu potvrdio uplatu …). `samo_neplaceno=True` (portal roditelja) odbija plaćenu
+    admin je u međuvremenu potvrdio mjesto …). `samo_neplaceno=True` (portal roditelja) odbija potvrđenu
     rezervaciju. ValueError s razlogom ako se ne smije. Vrati stari redak (dict)."""
     df = load_rezervacije(sheet)
     if df.empty or "rezervacija_id" not in df.columns:
@@ -631,7 +629,7 @@ def vrati_na_odabir_termina(sheet, rezervacija_id: str, ucenik_id: str, samo_nep
     if status not in STATUSI_REZERVACIJE_AKTIVNI:
         raise ValueError("Ta rezervacija je već otkazana — termin možete odabrati ponovno.")
     if samo_neplaceno and status not in STATUSI_REZERVACIJE_NEPLACENI:
-        raise ValueError("Termin je već plaćen — za promjenu nam se javite, rado ćemo pomoći.")
+        raise ValueError("Mjesto je već potvrđeno — za promjenu nam se javite, rado ćemo pomoći.")
     azuriraj_rezervaciju(sheet, int(r["_row"]), STATUS_REZERVACIJE_VRACENO)
     return r.to_dict()
 
@@ -642,7 +640,7 @@ def prebaci_rezervaciju(sheet, rezervacija_id: str, ucenik_id: str, nova_grupa_i
     drugu grupu ISTOG programa koja ima slobodno mjesto. Redoslijed je namjerno siguran:
       1. svježe pročitaj Rezervacije i Grupe, provjeri staru rezervaciju (kao vrati_na_odabir_termina),
       2. provjeri da nova grupa postoji, aktivna je, istog je programa i SADA ima slobodno mjesto,
-      3. upiši NOVU rezervaciju ("Rezervirano" — čeka potvrdu uplate kao i svaka nova),
+      3. upiši NOVU rezervaciju ("Rezervirano" — čeka potvrdu mjesta kao i svaka nova),
       4. tek onda staru stavi na "Otkazano".
     Ako se nova grupa u međuvremenu popuni, ništa se ne mijenja (staro mjesto ostaje).
     ValueError s razlogom ako se ne smije. Vrati rezervacija_id nove rezervacije."""
@@ -657,7 +655,7 @@ def prebaci_rezervaciju(sheet, rezervacija_id: str, ucenik_id: str, nova_grupa_i
     if status not in STATUSI_REZERVACIJE_AKTIVNI:
         raise ValueError("Ta rezervacija je već otkazana — termin možete odabrati ponovno.")
     if samo_neplaceno and status not in STATUSI_REZERVACIJE_NEPLACENI:
-        raise ValueError("Termin je već plaćen — za promjenu nam se javite, rado ćemo pomoći.")
+        raise ValueError("Mjesto je već potvrđeno — za promjenu nam se javite, rado ćemo pomoći.")
     grupe = load_grupe(sheet)
     grupe = grupe.drop_duplicates("grupa_id") if not grupe.empty else grupe
     stara = grupe[grupe["grupa_id"].astype(str) == str(r["grupa_id"])]
@@ -3004,7 +3002,7 @@ def _load_opcionalno(sheet, naziv: str) -> pd.DataFrame:
 
 
 def portal_raspored_grupa(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str) -> pd.DataFrame:
-    """§24.2: tjedni raspored grupnih programa (potvrđene + rezervirane, čekaju uplatu)."""
+    """§24.2: tjedni raspored grupnih programa (potvrđene + rezervirane, čekaju potvrdu mjesta)."""
     if df_rezervacije.empty or df_grupe.empty:
         return pd.DataFrame()
     rez = df_rezervacije[(df_rezervacije["ucenik_id"] == ucenik_id)
@@ -3020,7 +3018,7 @@ def portal_raspored_grupa(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, 
         "Dan": spojeno["dan"],
         "Vrijeme": spojeno["vrijeme"],
         "Učionica": spojeno["ucionica"].map(ucionica_javno),
-        "Status": spojeno["status"].map({"Potvrđeno": "✅ Potvrđeno", "Rezervirano": "🟠 Čeka potvrdu uplate"}),
+        "Status": spojeno["status"].map({"Potvrđeno": "✅ Potvrđeno", "Rezervirano": "🟠 Čeka potvrdu mjesta"}),
     }).reset_index(drop=True)
 
 
@@ -4165,9 +4163,8 @@ def zamjene_za_rucni_mail(ucenik: dict, df_racuni: pd.DataFrame, program: str,
         else:
             z["odjeljak_termina"] = (f"Termin nastave birate ovdje (link je personaliziran za {ime}):\n"
                                      f"{str(portal_url).rstrip('/')}/?ucenik_id={uid}\n\n"
-                                     f"Rezervaciju termina potrebno je potvrditi uplatom u roku od "
-                                     f"{REZERVACIJA_ROK_DANA} dana, nakon čega mjesto može biti ponuđeno "
-                                     f"sljedećem djetetu na listi čekanja.")
+                                     f"Rezervaciju termina potvrđujemo mi, a ponudu za plaćanje "
+                                     f"šaljemo naknadno (uskoro).")
     if df_racuni is None or df_racuni.empty or "status" not in df_racuni.columns:
         return z
     dok = df_racuni[(df_racuni["ucenik_id"].astype(str) == uid)
