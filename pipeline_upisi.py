@@ -3001,8 +3001,70 @@ def _load_opcionalno(sheet, naziv: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def portal_raspored_grupa(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str) -> pd.DataFrame:
-    """§24.2: tjedni raspored grupnih programa (potvrđene + rezervirane, čekaju potvrdu mjesta)."""
+def datum_hr(d) -> str:
+    """date → '11.01.2027.' (prazno ako nema datuma)."""
+    d = u_datum(d)
+    return f"{d:%d.%m.%Y.}" if d else ""
+
+
+def termini_grupe_za_roditelje(grupa, razdoblja: dict, praznici=None, otkazani=None) -> dict:
+    """18.12.2026. (Caki: „da se roditelji mogu organizirati”): kad grupa ima nastavu — ISTO kako aplikacija
+    planira termine (Razdoblja_termina: prvi termin + broj termina, ili zadani popis datuma za PRELOG;
+    praznici i otkazani termini preskočeni, kao i u kalendaru). Vrati {prvi, zadnji, broj, datumi,
+    bez_nastave: [(date, razlog)]} — bez_nastave su dani grupe koji padaju na praznik / otkazani termin
+    između prvog i zadnjeg (za PRELOG, koji ide po popisu nedjelja, prazno). Nema razdoblja → prvi None."""
+    g = grupa if isinstance(grupa, dict) else dict(grupa)
+    gid = str(g.get("grupa_id", "") or "").strip()
+    dan = str(g.get("dan", "") or "").strip()
+    praznici = praznici or {}
+    otkazani = otkazani or {}
+    od, do, broj = razdoblje_grupe_upisa(g, razdoblja or {}, praznici)
+    popis = datumi_grupe_upisa(gid, razdoblja or {})
+    blok = {"id": gid, "dan": dan, "datum_od": od, "datum_do": do, "broj_termina": broj, "datumi": popis}
+    datumi = datumi_termina_grupe(blok, praznici, otkazani) if (od or popis) else []
+    bez = []
+    if datumi and not popis and dan in DANI_U_TJEDNU:
+        d = datumi[0]
+        while d <= datumi[-1]:
+            if d not in datumi:
+                razlog = praznici.get(d) or (otkazani.get((gid, d)) or {}).get("razlog") or "nema nastave"
+                bez.append((d, razlog))
+            d += timedelta(days=7)
+    return {"prvi": datumi[0] if datumi else None, "zadnji": datumi[-1] if datumi else None,
+            "broj": len(datumi), "datumi": list(datumi), "bez_nastave": bez}
+
+
+def tablica_termina_grupa(df_grupe: pd.DataFrame, razdoblja: dict, praznici=None, otkazani=None,
+                          programi=None) -> pd.DataFrame:
+    """CRM (📅 Raspored Upisi): sve AKTIVNE grupe programa s datumima — točno ono što roditelji vide u Moj CAKI."""
+    stupci = ["Program", "Dan", "Vrijeme", "Učionica", "Prvi termin", "Zadnji termin", "Br. termina",
+              "Bez nastave", "Svi datumi", "_prvi"]
+    if df_grupe is None or getattr(df_grupe, "empty", True):
+        return pd.DataFrame(columns=stupci)
+    g = df_grupe[df_grupe["aktivna"].astype(str).str.strip().str.lower() == "da"].drop_duplicates("grupa_id")
+    if programi:
+        g = g[g["program"].isin(programi)]
+    redoslijed = {d: i for i, d in enumerate(DANI_U_TJEDNU)}
+    redci = []
+    for _, r in g.iterrows():
+        t = termini_grupe_za_roditelje(r.to_dict(), razdoblja, praznici, otkazani)
+        redci.append({"Program": KOMPONENTE.get(r["program"], r["program"]), "Dan": r["dan"], "Vrijeme": r["vrijeme"],
+                      "Učionica": ucionica_javno(r["ucionica"]), "Prvi termin": datum_hr(t["prvi"]) or "nije upisan",
+                      "Zadnji termin": datum_hr(t["zadnji"]), "Br. termina": t["broj"],
+                      "Bez nastave": ", ".join(f"{d:%d.%m.} ({n})" for d, n in t["bez_nastave"]),
+                      "Svi datumi": ", ".join(f"{d:%d.%m.}" for d in t["datumi"]),
+                      "_prvi": (str(r["program"]), redoslijed.get(str(r["dan"]), 9), str(r["vrijeme"]))})
+    t = pd.DataFrame(redci, columns=stupci)
+    if not t.empty:
+        t = t.sort_values("_prvi").reset_index(drop=True)
+    return t.drop(columns=["_prvi"])
+
+
+def portal_raspored_grupa(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str,
+                          razdoblja=None, praznici=None, otkazani=None) -> pd.DataFrame:
+    """§24.2: tjedni raspored grupnih programa (potvrđene + rezervirane, čekaju potvrdu mjesta).
+    18.12.2026.: s `razdoblja` (portal Moj CAKI) dobije i stupac „Prvi termin” (između Vrijeme i Učionica);
+    bez njega (admin, kartica učenika) stupci su kao prije."""
     if df_rezervacije.empty or df_grupe.empty:
         return pd.DataFrame()
     rez = df_rezervacije[(df_rezervacije["ucenik_id"] == ucenik_id)
@@ -3013,13 +3075,18 @@ def portal_raspored_grupa(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, 
     redoslijed = {d: i for i, d in enumerate(DANI_U_TJEDNU)}
     spojeno["_dan"] = spojeno["dan"].map(redoslijed).fillna(9)
     spojeno = spojeno.sort_values(["_dan", "vrijeme"])
-    return pd.DataFrame({
+    out = pd.DataFrame({
         "Program": spojeno["program"].map(lambda k: KOMPONENTE.get(k, k)),
         "Dan": spojeno["dan"],
         "Vrijeme": spojeno["vrijeme"],
         "Učionica": spojeno["ucionica"].map(ucionica_javno),
         "Status": spojeno["status"].map({"Potvrđeno": "✅ Potvrđeno", "Rezervirano": "🟠 Čeka potvrdu mjesta"}),
     }).reset_index(drop=True)
+    if razdoblja is not None:
+        prvi = [datum_hr(termini_grupe_za_roditelje(r.to_dict(), razdoblja, praznici, otkazani)["prvi"]) or "Javit ćemo"
+                for _, r in spojeno.iterrows()]
+        out.insert(3, "Prvi termin", prvi)
+    return out
 
 
 def portal_dolasci(df_dolasci: pd.DataFrame, df_termini: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str):

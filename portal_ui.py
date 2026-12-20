@@ -26,6 +26,10 @@ from pipeline_upisi import (
     ucionica_javno,
     kreiraj_rezervaciju,
     vrati_na_odabir_termina,      # 8.12.2026.: 🔄 Promijeni termin (dok nije plaćeno)
+    datum_hr,                     # 18.12.2026.: prvi termin i svi datumi grupe za roditelje
+    termini_grupe_za_roditelje,
+    load_otkazane,
+    otkazani_po_kljucu,
     prebaci_rezervaciju,          # 9.12.2026.: 🔀 prijelaz u drugu grupu sa slobodnim mjestom
     slobodna_mjesta_programa,
     load_racuni,
@@ -129,6 +133,27 @@ def _ucitaj_razdoblja():
 @st.cache_data(ttl=60)
 def _ucitaj_praznike():
     return ucitaj_praznike(_init_sheet())
+
+
+@st.cache_data(ttl=60)
+def _ucitaj_otkazane():
+    """18.12.2026.: otkazani datumi grupnih termina (tab Otkazani_termini), isto kao u adminu."""
+    try:
+        return otkazani_po_kljucu(load_otkazane(_init_sheet()))
+    except Exception:                       # noqa: BLE001 — bez taba nema otkazanih
+        return {}
+
+
+def _termini_grupe(grupa) -> dict:
+    """Prvi/zadnji/svi datumi grupe (18.12.2026.) — razdoblja, praznici i otkazani iz Sheeta (keš 60 s)."""
+    try:
+        return termini_grupe_za_roditelje(dict(grupa), _ucitaj_razdoblja(), _ucitaj_praznike(), _ucitaj_otkazane())
+    except Exception:                       # noqa: BLE001 — raspored se ne smije srušiti zbog datuma
+        return {"prvi": None, "zadnji": None, "broj": 0, "datumi": [], "bez_nastave": []}
+
+
+def _prvi_termin(grupa) -> str:
+    return datum_hr(_termini_grupe(grupa)["prvi"]) or "Javit ćemo"
 
 
 def pocetak_predmeta(oznaka: str, dan: str, razdoblja: dict, praznici: dict) -> str:
@@ -237,6 +262,32 @@ def samo_lista_cekanja(komponente: list, df_grupe: pd.DataFrame, df_rez: pd.Data
     return out
 
 
+def _svi_datumi_grupa(df_rez, df_grupe, ucenik_id):
+    """18.12.2026. (Caki: „da se roditelji mogu organizirati”): ispod tablice „Grupna nastava” — svi datumi
+    nastave za svaku grupu u kojoj dijete ima mjesto ili je na listi čekanja, i dani bez nastave."""
+    if df_rez.empty or df_grupe.empty:
+        return
+    moje = df_rez[(df_rez["ucenik_id"] == ucenik_id) & (df_rez["status"].isin(AKTIVNE_REZERVACIJE))]
+    grupe = df_grupe.drop_duplicates("grupa_id")
+    for _, r in moje.iterrows():
+        g = grupe[grupe["grupa_id"] == r["grupa_id"]]
+        if g.empty:
+            continue
+        g = g.iloc[0]
+        t = _termini_grupe(g)
+        naslov = f"📆 Svi datumi — {KOMPONENTE.get(g['program'], g['program'])}, {g['dan']} {g['vrijeme']}"
+        with st.expander(naslov + (f" ({t['broj']} termina)" if t["broj"] else "")):
+            if not t["datumi"]:
+                st.caption("Datumi još nisu objavljeni — javit ćemo vam se.")
+                continue
+            st.markdown(f"**Prvi termin:** {datum_hr(t['prvi'])} · **zadnji termin:** {datum_hr(t['zadnji'])}")
+            st.markdown(", ".join(f"{d:%d.%m.}" for d in t["datumi"]))
+            if t["bez_nastave"]:
+                st.caption("Bez nastave: " + ", ".join(f"{d:%d.%m.} ({n})" for d, n in t["bez_nastave"]))
+            if r["status"] == "Čekanje":
+                st.caption("Na listi ste čekanja za ovu grupu — datumi vrijede ako dobijete mjesto.")
+
+
 def raspored_liste_cekanja(df_rez: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_id: str) -> pd.DataFrame:
     """Redci za tablicu „Grupna nastava” u 🗓️ Raspored: termini na kojima je dijete na listi čekanja
     (isti stupci kao portal_raspored_grupa)."""
@@ -247,7 +298,8 @@ def raspored_liste_cekanja(df_rez: pd.DataFrame, df_grupe: pd.DataFrame, ucenik_
         return pd.DataFrame()
     sp = rez.merge(df_grupe.drop_duplicates("grupa_id"), on="grupa_id", how="inner", suffixes=("", "_g"))
     return pd.DataFrame({"Program": sp["program"].map(lambda k: KOMPONENTE.get(k, k)), "Dan": sp["dan"],
-                         "Vrijeme": sp["vrijeme"], "Učionica": sp["ucionica"].map(ucionica_javno),
+                         "Vrijeme": sp["vrijeme"], "Prvi termin": [_prvi_termin(r_) for _, r_ in sp.iterrows()],
+                         "Učionica": sp["ucionica"].map(ucionica_javno),
                          "Status": "🕐 Lista čekanja"}).reset_index(drop=True)
 
 
@@ -260,7 +312,8 @@ def _moj_termin(sheet, ucenik_id, komponenta, r, grupe_komp, df_grupe, df_rez):
     po grupama tog programa, 🔀 prijelaz u grupu sa slobodnim mjestom i ❌ otkazivanje (dok nije plaćeno)."""
     g = grupe_komp[grupe_komp["grupa_id"] == r["grupa_id"]].iloc[0]
     st.dataframe(pd.DataFrame([{"Program": KOMPONENTE.get(komponenta, komponenta), "Dan": g["dan"],
-                                "Vrijeme": g["vrijeme"], "Učionica": ucionica_javno(g["ucionica"]),
+                                "Vrijeme": g["vrijeme"], "Prvi termin": _prvi_termin(g),
+                                "Učionica": ucionica_javno(g["ucionica"]),
                                 "Status": STATUS_REZERVACIJE_PORTAL.get(r["status"], r["status"])}]),
                  hide_index=True, width="stretch")
     if r["status"] == "Čekanje":
@@ -271,7 +324,10 @@ def _moj_termin(sheet, ucenik_id, komponenta, r, grupe_komp, df_grupe, df_rez):
     druge = [x for x in grupe if x["grupa_id"] != str(r["grupa_id"])]
     if druge:
         st.markdown("**Slobodna mjesta po grupama**")
-        st.dataframe(pd.DataFrame([{"Dan": x["dan"], "Vrijeme": x["vrijeme"], "Učionica": ucionica_javno(x["ucionica"]),
+        st.dataframe(pd.DataFrame([{"Dan": x["dan"], "Vrijeme": x["vrijeme"],
+                                    "Prvi termin": _prvi_termin(grupe_komp[grupe_komp["grupa_id"].astype(str)
+                                                                           == x["grupa_id"]].iloc[0]),
+                                    "Učionica": ucionica_javno(x["ucionica"]),
                                     "Slobodno": f"🟢 {x['slobodna']}" if x["slobodna"] > 0 else "🔴 popunjeno"}
                                    for x in druge]), hide_index=True, width="stretch")
 
@@ -361,7 +417,8 @@ def _prikazi_odabir_termina(sheet, ucenik, ucenik_id, komponente, df_grupe, df_r
             kljuc = f"rez_{komponenta}_{grupa['grupa_id']}"
             with st.container(border=True):
                 c1, c2 = st.columns([3, 1])
-                c1.write(f"**{grupa['dan']} {grupa['vrijeme']}** — {ucionica_javno(grupa['ucionica'])}")
+                c1.write(f"**{grupa['dan']} {grupa['vrijeme']}** — {ucionica_javno(grupa['ucionica'])} · "
+                         f"prvi termin **{_prvi_termin(grupa)}**")
                 if dostupnost["status_boja"] == "zeleno":
                     c1.markdown(f":green[🟢 {dostupnost['slobodna']} slobodnih mjesta]")
                     status_nove = "Rezervirano"
@@ -492,7 +549,8 @@ def prikazi_portal():
     komponente = komponente_za_odabir(df_prijave, ucenik_id)
     bez_termina = treba_odabrati_termin(komponente, df_grupe, df_rez, ucenik_id)
     na_cekanju = samo_lista_cekanja(komponente, df_grupe, df_rez, ucenik_id)   # 9.12.2026. (US5427)
-    raspored = portal_raspored_grupa(df_rez, df_grupe, ucenik_id)
+    raspored = portal_raspored_grupa(df_rez, df_grupe, ucenik_id, _ucitaj_razdoblja(), _ucitaj_praznike(),
+                                     _ucitaj_otkazane())          # 18.12.2026.: + stupac „Prvi termin”
     raspored_matura = portal_raspored_matura(_ucitaj(naziv_taba_rasporeda_mature()), ucenik_id)   # 26.9.2026.
     tablica_dol, postotci = portal_dolasci(_ucitaj("Dolasci"), _ucitaj("Termini"), df_grupe, ucenik_id)
     # 31.10.2026.: uplate po ponudi (npr. gotovina, dio ili sve) — ako taba još nema, prazno
@@ -656,6 +714,7 @@ def prikazi_portal():
                 st.info("Nema rezerviranih termina grupne nastave.")
             else:
                 st.dataframe(prikaz_grupa, hide_index=True, width="stretch")
+                _svi_datumi_grupa(df_rez, df_grupe, ucenik_id)    # 18.12.2026.
                 if "📅 Odabir termina" in kartice:
                     # 9.12.2026.: prijelaz u drugu grupu / otkazivanje je u kartici 📅 Odabir termina
                     st.button("🔀 Promijeni ili otkaži termin grupe", key="raspored_promijeni",
