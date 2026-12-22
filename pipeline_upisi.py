@@ -2195,7 +2195,18 @@ def naziv_iz_sola(df_cjenik: pd.DataFrame, sifra: str, je90: bool = False) -> st
         if red90 and str(red90.get("opis", "")).strip():
             return str(red90["opis"]).strip()
     red = cijena_iz_cjenika(df_cjenik, sifra)
-    return str((red or {}).get("opis", "") or "").strip() or "Instrukcije"
+    naziv = str((red or {}).get("opis", "") or "").strip() or "Instrukcije"
+    return naziv_za_90_min(naziv) if je90 else naziv
+
+
+def naziv_za_90_min(naziv: str) -> str:
+    """22.12.2026.: Solo stavka za 60 min ("Individualne instrukcije 60 min") ne smije na ponudi stajati
+    uz termin od 90 min (Vita Merić, D-2sori2ulzxy3). Ako naziv navodi 60 min/minuta → 90; ako ne navodi
+    trajanje, doda se " (90 min)". Cijena se NE mijenja (40 € dolazi iz izracunaj_cijenu_termina)."""
+    if re.search(r"\b90\s*min", naziv):
+        return naziv
+    novi, n = re.subn(r"\b60(\s*)min", r"90\1min", naziv)
+    return novi if n else f"{naziv} (90 min)"
 
 
 def odredi_sifru_instrukcije(oblik: str, predmet: str, df_cjenik: pd.DataFrame | None = None) -> str:
@@ -2690,6 +2701,54 @@ def oznaci_dokument_placen(sheet, red: dict):
         ws_i, h_i, retci = _termini_dokumenta(sheet, red["dokument_id"])
         for r in retci:
             _azuriraj_polja(ws_i, r, {"uplata_potvrdjena_admin": "Da"}, h_i)
+
+
+# 22.12.2026.: skupno "💶 Označi plaćeno" — samo dokumenti koji su u Solu kao ponuda i čekaju uplatu
+STATUSI_ZA_SKUPNO_PLACENO = ("Poslano", "Isteklo")
+
+
+def oznaci_vise_placenim(sheet, dokument_ids: list) -> dict:
+    """22.12.2026.: isto što i oznaci_dokument_placen, ali za VIŠE dokumenata odjednom i u malo API poziva
+    (2 čitanja Racuni_i_ponude + 1 zapis; za Instrukcije još 1 čitanje + 1 zapis termina) — da 30 ponuda
+    ne potroši kvotu Sheets API-ja (60 zapisa/min). Status se provjerava SVJEŽE iz tablice: dokument koji
+    više nije Poslano/Isteklo (npr. već Plaćeno ili obrisan) se preskače. U Solo se NIŠTA ne šalje.
+    Vraća {"oznaceno": [dokument_id, ...], "preskoceno": [tekst, ...]}."""
+    rez = {"oznaceno": [], "preskoceno": []}
+    ids = [str(d).strip() for d in dict.fromkeys(dokument_ids or []) if str(d).strip()]
+    if not ids:
+        return rez
+    ws = sheet.worksheet(LEDGER_TAB)
+    df = _load_worksheet_df(ws)
+    headers = ws.row_values(1)   # stvarni položaj stupaca (i ako neki naslov u sredini fali)
+    c_status = headers.index("status") + 1
+    c_datum = headers.index("datum_placanja") + 1
+    sada = sada_zagreb().strftime("%Y-%m-%d %H:%M:%S")
+    data, instrukcije = [], []
+    for d in ids:
+        redovi = df[df["dokument_id"].astype(str) == d]
+        if redovi.empty:
+            rez["preskoceno"].append(f"{d}: dokument ne postoji u tablici.")
+            continue
+        r = redovi.iloc[0]
+        status = str(r.get("status", ""))
+        if status not in STATUSI_ZA_SKUPNO_PLACENO:
+            rez["preskoceno"].append(f"{r.get('ime_djeteta', '')} ({d}): status je „{status}” — preskočeno.")
+            continue
+        red = int(r["_row"])
+        data.append({"range": gspread.utils.rowcol_to_a1(red, c_status), "values": [["Plaćeno"]]})
+        data.append({"range": gspread.utils.rowcol_to_a1(red, c_datum), "values": [[sada]]})
+        rez["oznaceno"].append(d)
+        if str(r.get("program_tip", "")) == "Instrukcije":
+            instrukcije.append(d)
+    if data:
+        ws.batch_update(data, raw=True)
+    if instrukcije:
+        ws_i, h_i, retci = _termini_vise_dokumenata(sheet, instrukcije)
+        if retci:
+            c_upl = h_i.index("uplata_potvrdjena_admin") + 1
+            ws_i.batch_update([{"range": gspread.utils.rowcol_to_a1(int(x), c_upl), "values": [["Da"]]}
+                               for x in retci], raw=True)
+    return rez
 
 
 def oznaci_dokument_istekao(sheet, row_number: int):
