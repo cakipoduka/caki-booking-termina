@@ -30,6 +30,7 @@ from pipeline_upisi import (
     termini_grupe_za_roditelje,
     load_otkazane,
     otkazani_po_kljucu,
+    je_online_rezervacija,        # 21.12.2026.: učenik u grupi samo online (upisuje admin)
     prebaci_rezervaciju,          # 9.12.2026.: 🔀 prijelaz u drugu grupu sa slobodnim mjestom
     slobodna_mjesta_programa,
     load_racuni,
@@ -313,9 +314,11 @@ def _moj_termin(sheet, ucenik_id, komponenta, r, grupe_komp, df_grupe, df_rez):
     g = grupe_komp[grupe_komp["grupa_id"] == r["grupa_id"]].iloc[0]
     st.dataframe(pd.DataFrame([{"Program": KOMPONENTE.get(komponenta, komponenta), "Dan": g["dan"],
                                 "Vrijeme": g["vrijeme"], "Prvi termin": _prvi_termin(g),
-                                "Učionica": ucionica_javno(g["ucionica"]),
+                                "Učionica": "💻 Online" if je_online_rezervacija(r) else ucionica_javno(g["ucionica"]),
                                 "Status": STATUS_REZERVACIJE_PORTAL.get(r["status"], r["status"])}]),
                  hide_index=True, width="stretch")
+    if je_online_rezervacija(r):
+        st.info("💻 Nastavu u ovoj grupi pratite **online** — u isto vrijeme kad i grupa u učionici.")
     if r["status"] == "Čekanje":
         st.info("🕐 Na listi ste čekanja za ovaj termin — javit ćemo vam se ako se mjesto oslobodi. "
                 "Dok čekate, možete odmah prijeći u grupu koja ima slobodnih mjesta (ispod).")

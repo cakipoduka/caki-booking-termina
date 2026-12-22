@@ -519,9 +519,15 @@ def izracunaj_dostupnost(grupa_red: dict, df_rezervacije: pd.DataFrame) -> dict:
 
     potvrdjeno = 0
     na_cekanju = 0
+    online = 0
     if not rez_grupe.empty:
-        potvrdjeno = len(rez_grupe[rez_grupe["status"] == "Potvrđeno"])
-        na_cekanju = len(rez_grupe[rez_grupe["status"] == "Rezervirano"])
+        # 21.12.2026.: učenik koji nastavu prati ONLINE (stupac "nacin") ne zauzima mjesto u učionici
+        je_onl = rez_grupe.apply(je_online_rezervacija, axis=1) if STUPAC_NACIN_REZERVACIJE in rez_grupe.columns \
+            else pd.Series(False, index=rez_grupe.index)
+        u_ucionici = rez_grupe[~je_onl]
+        potvrdjeno = len(u_ucionici[u_ucionici["status"] == "Potvrđeno"])
+        na_cekanju = len(u_ucionici[u_ucionici["status"] == "Rezervirano"])
+        online = int((je_onl & rez_grupe["status"].isin(["Potvrđeno", "Rezervirano"])).sum())
 
     zauzeto = potvrdjeno + na_cekanju + admin_rez
     slobodna = kapacitet - zauzeto
@@ -538,6 +544,7 @@ def izracunaj_dostupnost(grupa_red: dict, df_rezervacije: pd.DataFrame) -> dict:
         "potvrdjeno": potvrdjeno,
         "na_cekanju_uplate": na_cekanju,
         "status_boja": boja,
+        "online": online,
     }
 
 
@@ -675,6 +682,101 @@ def prebaci_rezervaciju(sheet, rezervacija_id: str, ucenik_id: str, nova_grupa_i
                                   r.get("kontakt_roditelja", ""), status="Rezervirano")
     azuriraj_rezervaciju(sheet, int(r["_row"]), STATUS_REZERVACIJE_VRACENO)
     return nova_id
+
+
+# ------------------------------------------------------------------
+# 💻 UČENIK U GRUPI SAMO ONLINE (21.12.2026., Caki: Ivan Krznar — otac želi da prati petak 19:30 online,
+# a grupa je bila popunjena pa se nije mogao sam prijaviti). Admin odabere prijavljenog učenika i upiše ga u
+# grupu kao "online": rezervacija je "Potvrđeno" (pa ga vide dolasci, raspored, portal profesora i Moj CAKI
+# kao i svakog drugog), a u stupcu "nacin" piše "online" — takav učenik NE zauzima mjesto u učionici
+# (izracunaj_dostupnost ga ne broji), pa se može upisati i u popunjenu grupu.
+# Zaglavlje taba Rezervacije je zaštićeno: stupac "nacin" (I1) upisuje Caki ručno; bez njega se ništa ne piše.
+# ------------------------------------------------------------------
+
+STUPAC_NACIN_REZERVACIJE = "nacin"
+NACIN_ONLINE = "online"
+PORUKA_STUPAC_NACIN = ("U tabu **Rezervacije** nema stupca **nacin**. Zaglavlje taba je zaštićeno, pa ga "
+                       "aplikacija ne smije dodati sama: u Google Sheetu u tabu Rezervacije upiši u prvu praznu "
+                       "ćeliju prvog retka (obično **I1**) riječ **nacin** (malim slovima, bez kvačice) i osvježi stranicu.")
+
+
+def je_online_rezervacija(r) -> bool:
+    """Rezervacija učenika koji nastavu prati online (stupac "nacin" = "online")."""
+    try:
+        v = r.get(STUPAC_NACIN_REZERVACIJE, "")
+    except AttributeError:
+        return False
+    return NACIN_ONLINE in str(v if v is not None else "").strip().lower()
+
+
+def kandidati_za_online(df_prijave: pd.DataFrame, df_rezervacije: pd.DataFrame, grupa: dict) -> list:
+    """Učenici s aktivnom prijavom za program grupe koji u TOJ grupi još nemaju aktivnu rezervaciju:
+    [{ucenik_id, ime_djeteta, trenutno}] — `trenutno` = opis postojećeg termina u istom programu (ili "")."""
+    program = str(grupa.get("program", "")).strip()
+    gid = str(grupa.get("grupa_id", "")).strip()
+    if df_prijave is None or getattr(df_prijave, "empty", True) or not program:
+        return []
+    pr = df_prijave[(df_prijave["komponenta"].astype(str).str.strip() == program)
+                    & (~df_prijave["status_kontakta"].astype(str).str.strip().isin(STATUSI_NEAKTIVNI))]
+    if "sezona" in pr.columns:
+        pr = pr[pr["sezona"].astype(str).str.strip().isin([SEZONA, ""])]
+    rez = df_rezervacije if df_rezervacije is not None else pd.DataFrame()
+    akt = rez[rez["status"].astype(str).str.strip().isin(STATUSI_REZERVACIJE_AKTIVNI)] if not rez.empty else rez
+    out, vidjeni = [], set()
+    for _, r in pr.iterrows():
+        uid = str(r.get("ucenik_id", "")).strip()
+        if not uid or uid in vidjeni:
+            continue
+        vidjeni.add(uid)
+        moje = akt[akt["ucenik_id"].astype(str).str.strip() == uid] if not akt.empty else akt
+        if not moje.empty and (moje["grupa_id"].astype(str) == gid).any():
+            continue                                              # već je u ovoj grupi
+        out.append({"ucenik_id": uid, "ime_djeteta": str(r.get("ime_djeteta", "")).strip(),
+                    "trenutno": ", ".join(f"{x['grupa_id']} ({x['status']})" for _, x in moje.iterrows())})
+    return sorted(out, key=lambda x: x["ime_djeteta"])
+
+
+def upisi_online_u_grupu(sheet, grupa_id: str, ucenik_id: str) -> tuple:
+    """💻 Admin upisuje prijavljenog učenika u grupu kao ONLINE (21.12.2026.).
+    1. stupac "nacin" mora postojati (inače ValueError s uputom — zaglavlje se ne dira),
+    2. grupa postoji i nije arhivirana; učenik ima aktivnu prijavu za program grupe,
+    3. NOVA rezervacija "Potvrđeno" + nacin "online" (kapacitet se ne provjerava — online ne zauzima mjesto),
+    4. TEK ONDA ostale aktivne rezervacije učenika u ISTOM programu → "Otkazano" (ne brišu se).
+    Vrati (rezervacija_id, [otkazani rezervacija_id])."""
+    ws = sheet.worksheet("Rezervacije")
+    headers = ws.row_values(1)
+    if STUPAC_NACIN_REZERVACIJE not in headers:
+        raise ValueError(PORUKA_STUPAC_NACIN.replace("**", ""))
+    uid = str(ucenik_id or "").strip()
+    grupe = load_grupe(sheet)
+    g = grupe[grupe["grupa_id"].astype(str) == str(grupa_id)] if not grupe.empty else grupe
+    if g.empty:
+        raise ValueError("Grupa ne postoji — osvježi stranicu.")
+    g = g.iloc[0]
+    if str(g.get("aktivna", "")).strip().lower() == GRUPA_ARHIVA:
+        raise ValueError("Grupa je arhivirana.")
+    program = str(g["program"]).strip()
+    prijave = load_prijave(sheet)
+    kand = [k for k in kandidati_za_online(prijave, load_rezervacije(sheet), g.to_dict()) if k["ucenik_id"] == uid]
+    if not kand:
+        raise ValueError("Učenik nema aktivnu prijavu za ovaj program ili je već u ovoj grupi — osvježi stranicu.")
+    df = load_rezervacije(sheet)
+    stare = df[(df["ucenik_id"].astype(str).str.strip() == uid)
+               & (df["status"].astype(str).str.strip().isin(STATUSI_REZERVACIJE_AKTIVNI))] if not df.empty else df
+    ids_grupa_programa = set(grupe[grupe["program"].astype(str).str.strip() == program]["grupa_id"].astype(str))
+    stare = stare[stare["grupa_id"].astype(str).isin(ids_grupa_programa)] if not stare.empty else stare
+    kontakt = str(stare.iloc[0].get("kontakt_roditelja", "")) if not stare.empty else ""
+    rezervacija_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+    vrijednosti = {"rezervacija_id": rezervacija_id, "grupa_id": str(grupa_id), "ucenik_id": uid,
+                   "ime_djeteta": kand[0]["ime_djeteta"], "kontakt_roditelja": kontakt,
+                   "vrijeme_rezervacije": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "status": "Potvrđeno",
+                   "sezona": SEZONA, STUPAC_NACIN_REZERVACIJE: NACIN_ONLINE}
+    ws.append_row([vrijednosti.get(h, "") for h in headers])
+    otkazane = []
+    for _, r in stare.iterrows():
+        azuriraj_rezervaciju(sheet, int(r["_row"]), STATUS_REZERVACIJE_VRACENO)
+        otkazane.append(str(r.get("rezervacija_id", "")))
+    return rezervacija_id, otkazane
 
 
 def slobodna_mjesta_programa(df_grupe: pd.DataFrame, df_rezervacije: pd.DataFrame, program: str) -> list:
@@ -3075,11 +3177,13 @@ def portal_raspored_grupa(df_rezervacije: pd.DataFrame, df_grupe: pd.DataFrame, 
     redoslijed = {d: i for i, d in enumerate(DANI_U_TJEDNU)}
     spojeno["_dan"] = spojeno["dan"].map(redoslijed).fillna(9)
     spojeno = spojeno.sort_values(["_dan", "vrijeme"])
+    online = spojeno.apply(je_online_rezervacija, axis=1) if STUPAC_NACIN_REZERVACIJE in spojeno.columns \
+        else pd.Series(False, index=spojeno.index)                       # 21.12.2026.
     out = pd.DataFrame({
         "Program": spojeno["program"].map(lambda k: KOMPONENTE.get(k, k)),
         "Dan": spojeno["dan"],
         "Vrijeme": spojeno["vrijeme"],
-        "Učionica": spojeno["ucionica"].map(ucionica_javno),
+        "Učionica": [("💻 Online" if o else ucionica_javno(u)) for u, o in zip(spojeno["ucionica"], online)],
         "Status": spojeno["status"].map({"Potvrđeno": "✅ Potvrđeno", "Rezervirano": "🟠 Čeka potvrdu mjesta"}),
     }).reset_index(drop=True)
     if razdoblja is not None:
@@ -4713,7 +4817,9 @@ def stanje_predmeta(red, dok_po_retku: dict) -> dict:
         if s == "Plaćeno":
             return {"kod": "placeno", "oznaka": "✅ Plaćeno" + (f" ({broj})" if broj else ""), "uredivo": False}
         if s in _DOK_UGASEN:
-            return {"kod": "ugasen", "oznaka": f"🗑️ Ponuda {s.lower()} — novu napravi u 💶 Financije (✏️ Ispravi)",
+            # 19.12.2026.: prije je pisalo „novu napravi u Financije (✏️ Ispravi)” — ali ✏️ Ispravi postoji samo
+            # za POSLANU ponudu, pa nove ponude nije bilo moguće napraviti (Filip Krznar). Sad: označi i 📤.
+            return {"kod": "ugasen", "oznaka": f"🗑️ Ponuda {s.lower()} — označi predmet i klikni 📤 za novu ponudu",
                     "uredivo": False}
     if str(red.get("solo_poslano", "") or "").strip():
         gotovina = "gotovin" in str(red.get("napomena", "") or "").lower()
@@ -4790,7 +4896,8 @@ def spremi_statuse_predmeta(sheet, statusi: dict, subjekt: str = "") -> int:
             raise ValueError(f"redak_id {rid} postoji u tabu Prijave u više redaka — ispravi duplikat u Sheetu "
                              "(upis bi mogao pasti na krivi redak).")
         broj, red = retci[rid]
-        if not stanje_predmeta(red, dok)["uredivo"]:
+        stanje = stanje_predmeta(red, dok)
+        if not (stanje["uredivo"] or stanje["kod"] == "ugasen"):   # 19.12.2026.: ugašena ponuda = nema živog dokumenta
             continue
         polja = {}
         if red.get("status_kontakta", "") != novi:
@@ -4850,6 +4957,103 @@ def posalji_predmete_u_financije(sheet, redak_ids: list, subjekt: str) -> int:
         raise ValueError("Odabrani predmeti su već poslani u Financije (ili otkazani) — osvježi stranicu.")
     _upisi_prijave(ws, h, izmjene)
     return len(izmjene)
+
+
+def _kratko_ime_predmeta(red) -> str:
+    """'matematika A' / 'MAT-DUGI' — za poruke i upozorenja (bez ovisnosti o adminu)."""
+    ime = _cisto(red.get("predmet")) or _cisto(red.get("komponenta")) or _cisto(red.get("redak_id"))
+    razina = _cisto(red.get("razina_ispita"))
+    return f"{ime} {razina}".strip()
+
+
+def nova_ponuda_iz_ugasene(sheet, redak_ids: list, subjekt: str) -> tuple:
+    """19.12.2026. (Filip Krznar): predmet čija je ponuda OBRISANA/OTKAZANA (kod „ugasen”) → NOVI nacrt
+    samo s označenim predmetima. Primjer: ponuda MAT+FIZ, učenik se ispiše s fizike, stara ponuda se obriše
+    u Solu → nova ponuda samo za MAT, s istom cijenom i popustom kao u staroj.
+
+    Zašto ne preko posalji_nakon (Apps Script sastaviNacrte): taj redak već ima solo_poslano='Da' i
+    pripada starom dokumentu, pa ga skripta ne uzima. Zato nacrt pišemo izravno (kao ♻️ Vrati u nacrt),
+    ali BEZ predmeta koji nisu označeni — ♻️ Vrati u nacrt vratio bi i fiziku i prepisao joj Otkazano u
+    Potvrdio. U Solo se NIŠTA ne šalje: nacrt se pojavi u 💶 Financije → 🟡 Čeka odobrenje.
+    Stari dokument dobiva oznaku „♻️ Vraćeno iz …” u novom nacrtu, pa ga ♻️ Vrati u nacrt više ne nudi.
+    Vraća (novi_dokument_id, [preskočeni redak_id-evi])."""
+    if subjekt not in SOLO_SUBJEKTI:
+        raise ValueError("Odaberi pravni subjekt (Solo račun) za ovu ponudu.")
+    if not redak_ids:
+        raise ValueError("Nijedan predmet nije označen za slanje.")
+    ws_p, h, retci = _svjeze_prijave(sheet)
+    df_rac = load_racuni(sheet)                       # svježe — dvostruki klik ne smije napraviti dva nacrta
+    dok = dokumenti_po_retku(df_rac)
+    odabrani, preskoceno = [], []
+    for rid in redak_ids:
+        if rid not in retci:
+            preskoceno.append(rid)
+            continue
+        if rid in retci.dupli:
+            raise ValueError(f"redak_id {rid} postoji u tabu Prijave u više redaka — ispravi duplikat u Sheetu "
+                             "(upis bi mogao pasti na krivi redak).")
+        broj, red = retci[rid]
+        if stanje_predmeta(red, dok)["kod"] != "ugasen" or red.get("status_kontakta") in STATUSI_NEAKTIVNI:
+            preskoceno.append(rid)
+            continue
+        odabrani.append((rid, broj, red))
+    if not odabrani:
+        raise ValueError("Odabrani predmeti više nemaju obrisanu ponudu (možda je nacrt već napravljen) — "
+                         "osvježi stranicu.")
+    ucenici = {_cisto(r.get("ucenik_id")) for _, _, r in odabrani}
+    programi = {_cisto(r.get("program_tip")) for _, _, r in odabrani}
+    if len(ucenici) != 1:
+        raise ValueError("Nova ponuda može sadržavati predmete samo jednog učenika.")
+    if len(programi) != 1:
+        raise ValueError("Maturu i Upise pošalji kao zasebne ponude (označi samo predmete jednog programa).")
+
+    stavke, stari, prvi_dok = [], [], None
+    for rid, _, red in odabrani:
+        stari_id = dok[rid]["dokument_id"]
+        stari_red = df_rac[df_rac["dokument_id"].astype(str) == stari_id]
+        if stari_red.empty:
+            raise ValueError(f"Ne nalazim staru ponudu {stari_id} u Racuni_i_ponude.")
+        grupa = dokumenti_grupe(df_rac, stari_red.iloc[0]).copy()
+        grupa["_k"] = pd.to_numeric(grupa.get("rata_broj", 1), errors="coerce").fillna(1)
+        prvi = grupa.sort_values("_k").iloc[0].to_dict()
+        prvi_dok = prvi_dok or prvi
+        for d_ in grupa["dokument_id"].astype(str):
+            if d_ not in stari:
+                stari.append(d_)
+        sve = parsiraj_stavke(_cisto(prvi.get("stavke_izvorno_json")) or prvi.get("stavke_snapshot_json"))
+        moje = [s_ for s_ in sve if str(s_.get("izvor", "")) == f"P:{rid}"]
+        if not moje:
+            raise ValueError(f"U staroj ponudi {prvi.get('broj_dokumenta') or stari_id} nema stavke za "
+                             f"{_kratko_ime_predmeta(red)} — napravi ponudu ručno u 💶 Financije.")
+        stavke.extend(moje)
+    stavke = preracunaj_stavke(stavke)
+
+    novi_id = "D-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+    opis = ", ".join(_kratko_ime_predmeta(r) for _, _, r in odabrani)
+    _dodaj_red_po_nazivu(sheet.worksheet(LEDGER_TAB), {
+        "dokument_id": novi_id, "ucenik_id": ucenici.pop(), "ime_djeteta": _cisto(prvi_dok.get("ime_djeteta")),
+        "program_tip": programi.pop(), "solo_racun": subjekt,
+        "tip_dokumenta": _cisto(prvi_dok.get("tip_dokumenta")) or "Ponuda", "status": "Nacrt",
+        "iznos_ukupno": zbroj_stavki_centi(stavke) / 100,
+        "stavke_snapshot_json": json.dumps(stavke, ensure_ascii=False),
+        "izvorni_redci": ",".join(f"P:{rid}" for rid, _, _ in odabrani),
+        "nacin_uplate": _cisto(prvi_dok.get("nacin_uplate")) or 1,
+        "napomena": _cisto(prvi_dok.get("napomena")), "datum_kreiranja": sada_zagreb().strftime("%Y-%m-%d %H:%M:%S"),
+        "upozorenja": f"{OZNAKA_VRACENO} {', '.join(stari)}. Nova ponuda samo za: {opis}. "
+                      "Provjeri stavke, popust i rate pa pošalji.",
+    })
+    izmjene = {}
+    for rid, broj, red in odabrani:
+        polja = {}
+        if red.get("status_kontakta") != "Potvrdio":
+            polja["status_kontakta"] = "Potvrdio"
+        if "solo_racun" in h and red.get("solo_racun", "") != subjekt:
+            polja["solo_racun"] = subjekt
+        if polja:
+            izmjene[broj] = polja
+    if izmjene:
+        _upisi_prijave(ws_p, h, izmjene)
+    return novi_id, preskoceno
 
 
 def oznaci_predmete_gotovinom(sheet, redak_ids: list) -> int:
